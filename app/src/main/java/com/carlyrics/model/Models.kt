@@ -41,8 +41,27 @@ data class LyricWord(
 data class LyricLine(
     val timestamp: Long,    // 毫秒时间戳
     val text: String,
-    val words: List<LyricWord> = emptyList()
+    val words: List<LyricWord> = emptyList(),
+    val translation: String? = null
 ) {
+    /**
+     * 按展示偏好解析当前行。
+     * 选择翻译且当前行存在译文时替换文本，并清空原文逐字时间轴以避免卡拉OK错位。
+     */
+    fun resolveDisplay(preferTranslation: Boolean): LyricLine {
+        if (!preferTranslation) return this
+        val trans = translation?.trim()
+        if (trans.isNullOrEmpty()) return this
+        return copy(text = trans, words = emptyList())
+    }
+
+    companion object {
+        fun resolveDisplayList(lines: List<LyricLine>, preferTranslation: Boolean): List<LyricLine> {
+            if (!preferTranslation || lines.isEmpty()) return lines
+            return lines.map { it.resolveDisplay(preferTranslation = true) }
+        }
+    }
+
     @Transient
     private var cachedGeneratedWords: List<LyricWord>? = null
 

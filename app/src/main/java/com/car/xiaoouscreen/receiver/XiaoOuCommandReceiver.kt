@@ -105,6 +105,9 @@ class XiaoOuCommandReceiver : BroadcastReceiver() {
                 val low = intent.getBooleanExtra(WeatherOverlayService.EXTRA_BATTERY_LOW, false)
                 CarGearManager.getInstance(context).simulateBattery(voltage, soh, soc, low)
             }
+            WeatherOverlayService.ACTION_SIMULATE_TIRE -> {
+                com.car.xiaoouscreen.car.CarTireParser.dispatchSimulatedIntent(context, intent)
+            }
             WeatherOverlayService.ACTION_SIMULATE_TEMPS -> {
                 val outT = if (intent.hasExtra(WeatherOverlayService.EXTRA_OUTSIDE_TEMP)) {
                     intent.getFloatExtra(WeatherOverlayService.EXTRA_OUTSIDE_TEMP, Float.NaN).takeIf { !it.isNaN() }
@@ -148,6 +151,16 @@ class XiaoOuCommandReceiver : BroadcastReceiver() {
                 }
                 CarGearManager.getInstance(context).simulateRpm(eng, mot, resetPeaks, mode)
             }
+            WeatherOverlayService.ACTION_SIMULATE_SPEED -> {
+                val speed = intent.getFloatExtra("speed", 0f)
+                val valid = intent.getBooleanExtra("valid", true)
+                val gear = intent.getIntExtra("gear", -1).takeIf { it in 1..8 }
+                val targetGear = intent.getIntExtra("target_gear", -1).takeIf { it in 1..8 } ?: 0
+                CarGearManager.getInstance(context).simulateVehicleSpeed(speed, valid)
+                if (gear != null) {
+                    CarGearManager.getInstance(context).simulateTcuGear(gear, targetGear)
+                }
+            }
             WeatherOverlayService.ACTION_SIMULATE_LANE_CHANGE -> {
                 val left = intent.getIntExtra(WeatherOverlayService.EXTRA_LANE_LEFT_WARNING, 0)
                 val right = intent.getIntExtra(WeatherOverlayService.EXTRA_LANE_RIGHT_WARNING, 0)
@@ -161,6 +174,11 @@ class XiaoOuCommandReceiver : BroadcastReceiver() {
                 val avmDir = intent.getIntExtra(WeatherOverlayService.EXTRA_TURN_AVM, 0)
                 CarGearManager.getInstance(context).simulateTurnSignal(left, right, hazard, avmDir)
             }
+            WeatherOverlayService.ACTION_SIMULATE_VOICE_LISTEN -> {
+                val listening = intent.getBooleanExtra(WeatherOverlayService.EXTRA_VOICE_LISTENING, true)
+                Log.i(TAG, "🎙️ 静态广播触发模拟语音聆听: listening=$listening")
+                com.car.xiaoouscreen.pet.CutePetSignalCoordinator.onVoiceListeningChanged(listening, "ADB-Static")
+            }
             WeatherOverlayService.ACTION_SIMULATE_MUSIC -> {
                 val playing = intent.getBooleanExtra(WeatherOverlayService.EXTRA_MUSIC_PLAYING, true)
                 val title = intent.getStringExtra(WeatherOverlayService.EXTRA_MUSIC_TITLE) ?: "测试曲目"
@@ -173,6 +191,7 @@ class XiaoOuCommandReceiver : BroadcastReceiver() {
                     duration = 200000L
                 )
                 com.car.xiaoouscreen.XiaoOuApplication.rhythmEngine.onTrackChanged(track)
+                com.car.xiaoouscreen.pet.CutePetSignalCoordinator.onSimulatedMusicPlayingChanged(playing, "ADB-Static")
             }
             WeatherOverlayService.ACTION_SIMULATE_PREEMPT -> {
                 val reason = intent.getStringExtra("reason") ?: "ADB静态广播模拟抢占"

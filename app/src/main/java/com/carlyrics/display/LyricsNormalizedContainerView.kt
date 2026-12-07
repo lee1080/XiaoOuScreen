@@ -100,13 +100,15 @@ class LyricsNormalizedContainerView @JvmOverloads constructor(
     private var isPaused = false
     var onBackgroundUpdated: (() -> Unit)? = null
     private val bgSyncPulseRunnable = Runnable { onBackgroundUpdated?.invoke() }
+    private val bgSyncDelayedPulseRunnable = Runnable { onBackgroundUpdated?.invoke() }
 
     private fun scheduleBackgroundSyncPulses(hasNetworkUrl: Boolean) {
         onBackgroundUpdated?.invoke()
         removeCallbacks(bgSyncPulseRunnable)
+        removeCallbacks(bgSyncDelayedPulseRunnable)
         postDelayed(bgSyncPulseRunnable, 120L)
         if (hasNetworkUrl) {
-            postDelayed({ onBackgroundUpdated?.invoke() }, 420L)
+            postDelayed(bgSyncDelayedPulseRunnable, 420L)
         }
     }
 
@@ -243,7 +245,12 @@ class LyricsNormalizedContainerView @JvmOverloads constructor(
             newSkin.setCoverUrl(savedCoverUrl)
         }
         if (savedLyricLines.isNotEmpty()) {
-            newSkin.setLyrics(savedLyricLines)
+            newSkin.setLyrics(
+                LyricLine.resolveDisplayList(
+                    savedLyricLines,
+                    com.carlyrics.util.PrefsManager.isPreferTranslationLyrics()
+                )
+            )
         }
         if (savedProgressMs > 0L) {
             newSkin.updateProgress(savedProgressMs)
@@ -302,7 +309,26 @@ class LyricsNormalizedContainerView @JvmOverloads constructor(
 
     fun setLyrics(lines: List<LyricLine>) {
         savedLyricLines = lines
-        currentSkin?.setLyrics(lines)
+        currentSkin?.setLyrics(
+            LyricLine.resolveDisplayList(
+                lines,
+                com.carlyrics.util.PrefsManager.isPreferTranslationLyrics()
+            )
+        )
+    }
+
+    /**
+     * 当“原文 / 翻译”展示偏好切换时，基于已缓存的原始双轨歌词立刻重绘，无需重新拉取。
+     */
+    fun refreshLanguageMode() {
+        val resolved = LyricLine.resolveDisplayList(
+            savedLyricLines,
+            com.carlyrics.util.PrefsManager.isPreferTranslationLyrics()
+        )
+        currentSkin?.setLyrics(resolved)
+        if (savedProgressMs > 0L) {
+            currentSkin?.updateProgress(savedProgressMs)
+        }
     }
 
     fun updateProgress(positionMs: Long) {
@@ -435,6 +461,7 @@ class LyricsNormalizedContainerView @JvmOverloads constructor(
         isBurnInTickerRunning = false
         removeCallbacks(burnInShiftRunnable)
         removeCallbacks(bgSyncPulseRunnable)
+        removeCallbacks(bgSyncDelayedPulseRunnable)
         onBackgroundUpdated = null
         pause()
         super.onDetachedFromWindow()

@@ -73,6 +73,11 @@ object AmbientLightManager {
     private var autoReclaimRunnable: Runnable? = null
     private var colorReclaimWatchdog: Runnable? = null
     private var voiceAssistantReceiver: BroadcastReceiver? = null
+    private var callListener: CarCallManager.CallListener? = null
+    @Volatile private var smartLightsServiceInstalled: Boolean? = null
+    private val ipcExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "AmbientLight-IPC").apply { isDaemon = true }
+    }
 
     // 原车中控当前上报的氛围灯亮度 (1..10 档，默认 8 档即 80%)
     private val _nativeCarBrightness = MutableStateFlow(8)
@@ -227,13 +232,34 @@ object AmbientLightManager {
         }
 
         recomputeScale()
-        registerVoiceReceiver(context)
-        registerCallListener(context)
+        registerVoiceReceiver(appContext!!)
+        registerCallListener(appContext!!)
         bind()
+    }
+
+    private fun hasSmartLightsService(ctx: Context?): Boolean {
+        smartLightsServiceInstalled?.let { return it }
+        val context = ctx ?: appContext ?: return false
+        val installed = try {
+            val intent = Intent().apply {
+                component = ComponentName(SERVER_PACKAGE, SERVER_CLASS)
+            }
+            context.packageManager.resolveService(intent, 0) != null
+        } catch (_: Exception) {
+            false
+        }
+        smartLightsServiceInstalled = installed
+        return installed
+    }
+
+    fun isHardwareAvailable(ctx: Context? = appContext): Boolean {
+        val context = ctx ?: appContext ?: return false
+        return hasSmartLightsService(context) || CarGearManager.getInstance(context).isCarEnvironmentSupported()
     }
 
     private fun registerVoiceReceiver(context: Context) {
         if (voiceAssistantReceiver != null) return
+        val regCtx = appContext ?: context.applicationContext
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(ctx: Context?, intent: Intent?) {
                 val action = intent?.action ?: return
@@ -262,7 +288,7 @@ object AmbientLightManager {
             addAction("com.chinatsp.intent.action_VOICE_DISAPPEAR")
         }
         try {
-            context.registerReceiver(receiver, filter)
+            regCtx.registerReceiver(receiver, filter)
             voiceAssistantReceiver = receiver
             AppLogger.i(TAG, "🎙️ 成功注册欧尚小欧语音助手状态监听广播")
         } catch (t: Throwable) {
@@ -271,8 +297,10 @@ object AmbientLightManager {
     }
 
     private fun registerCallListener(context: Context) {
+        if (callListener != null) return
+        val regCtx = appContext ?: context.applicationContext
         try {
-            CarCallManager.getInstance(context).addListener(object : CarCallManager.CallListener {
+            val listener = object : CarCallManager.CallListener {
                 override fun onCallChanged(callInfo: CarCallManager.CallInfo) {
                     if (callInfo.isCallActive) {
                         preempt("蓝牙电话通话中")
@@ -284,7 +312,9 @@ object AmbientLightManager {
                         }
                     }
                 }
-            })
+            }
+            callListener = listener
+            CarCallManager.getInstance(regCtx).addListener(listener)
             AppLogger.i(TAG, "📞 成功挂载 CarCallManager 电话状态监听")
         } catch (t: Throwable) {
             AppLogger.w(TAG, "挂载 CarCallManager 异常: ${t.message}")
@@ -294,6 +324,10 @@ object AmbientLightManager {
     fun bind() {
         val ctx = appContext ?: return
         if (_isConnected.value && lightsService != null) return
+        if (!hasSmartLightsService(ctx)) {
+            AppLogger.i(TAG, "当前设备未检测到 SmartLightsServer 服务，跳过 AIDL 绑定与无效重连")
+            return
+        }
 
         try {
             val intent = Intent().apply {
@@ -323,6 +357,12 @@ object AmbientLightManager {
             } catch (_: Exception) {}
             voiceAssistantReceiver = null
         }
+        callListener?.let {
+            try {
+                CarCallManager.getInstance(ctx).removeListener(it)
+            } catch (_: Exception) {}
+            callListener = null
+        }
         try {
             lightsService?.asBinder()?.unlinkToDeath(deathRecipient, 0)
         } catch (_: Exception) {}
@@ -338,7 +378,8 @@ object AmbientLightManager {
     }
 
     private fun tryRebind() {
-        if (appContext == null) return
+        val ctx = appContext ?: return
+        if (!hasSmartLightsService(ctx)) return
         rebindRunnable?.let { mainHandler.removeCallbacks(it) }
         rebindRunnable = Runnable {
             if (!_isConnected.value) {
@@ -368,6 +409,17 @@ object AmbientLightManager {
         autoReclaimRunnable = Runnable {
             reclaim("自动延时恢复($reason)")
         }.also { r -> mainHandler.postDelayed(r, effectiveDelay) }
+    }
+
+    /**
+     * 仅当原车非通话类抢占已超过自动恢复保护窗口 (>= 6s) 时，才允许音乐律动起播打破陈旧锁；
+     * 防止在语音助手交互活跃窗口内强行抢回灯光控制权导致反复闪切。
+     */
+    fun canReclaimOnPlaybackStart(): Boolean {
+        if (!_isPreempted.value) return false
+        if (currentPreemptionReason == "蓝牙电话通话中") return false
+        val elapsed = SystemClock.uptimeMillis() - preemptTimestampMs
+        return elapsed >= 6000L
     }
 
     /**
@@ -406,23 +458,33 @@ object AmbientLightManager {
             }
 
             val isCoverColorMode = try { PrefsManager.isAmbientLightColorSyncEnabled() } catch (_: Exception) { true }
-            // 1. 确保物理总开关开启；律动开关按真实播放状态恢复（暂停期间不再强开律动）
-            lightsService?.setControlSwitch(SWITCH_TYPE_ATMOSPHERE_LAMP, true)
-            lightsService?.setControlSwitch(SWITCH_TYPE_MUSIC_RHYTHM, isMusicRhythmActive)
-            CarGearManager.getInstance(ctx).setAmbientLightSwitch(true)
-
-            // 2. 仅在根据封面颜色变换模式且已有有效提取色号 (1..64) 时，关停原车随机抢占并写入基色；
-            // 若为使用系统设置颜色模式，坚决不触碰原车颜色开关与色号，允许用户自由使用原车设置（单色或随机）
-            if (isCoverColorMode && rawColor in 1..64) {
-                lightsService?.setControlSwitch(SWITCH_TYPE_COLOR_RANDOM, false)
-                lightsService?.setMusicColorRandomMode(false)
-                lightsService?.setUserSelectColor(rawColor)
-                lightsService?.setColorSelector(rawColor, false)
-                CarGearManager.getInstance(ctx).setAmbientLightColor(rawColor)
+            val service = lightsService
+            if (service != null) {
+                ipcExecutor.execute {
+                    try {
+                        service.setControlSwitch(SWITCH_TYPE_ATMOSPHERE_LAMP, true)
+                        service.setControlSwitch(SWITCH_TYPE_MUSIC_RHYTHM, isMusicRhythmActive)
+                        if (isCoverColorMode && rawColor in 1..64) {
+                            service.setControlSwitch(SWITCH_TYPE_COLOR_RANDOM, false)
+                            service.setMusicColorRandomMode(false)
+                            service.setUserSelectColor(rawColor)
+                            service.setColorSelector(rawColor, false)
+                        }
+                    } catch (e: Exception) {
+                        AppLogger.d(TAG, "reclaimAndSync AIDL 异常: ${e.message}")
+                    }
+                }
+            }
+            val gearMgr = CarGearManager.getInstance(ctx)
+            if (gearMgr.isCabinHardwareReady()) {
+                gearMgr.setAmbientLightSwitch(true)
+                if (isCoverColorMode && rawColor in 1..64) {
+                    gearMgr.setAmbientLightColor(rawColor)
+                }
             }
 
-            // 3. 重新同步亮度
-            reapplyCurrentBrightness()
+            // 3. 重新同步亮度：先复位至基准常亮档位，避免接管瞬间沿用抢占前的律动波谷低亮度 (1~3级)
+            setLuminance(-1)
             AppLogger.i(TAG, "🚀 [接管恢复完成] 成功重新接管原车氛围灯 (触发源=$origin, 模式=${if (isCoverColorMode) "封面色彩" else "系统色彩"}, 亮度=${_currentLuminance.value}级)")
         } catch (t: Throwable) {
             AppLogger.e(TAG, "reclaimAndSync 执行异常: ${t.message}", t)
@@ -471,14 +533,20 @@ object AmbientLightManager {
         val effectiveLevel = if (effectiveNightMode) max(1, (baseLevel * 0.5f).roundToInt()) else baseLevel
 
         val ctx = appContext
-        // 关键物理接管：立即同步下发到原车 AIDL 与 CAN 硬件总线
-        try {
-            lightsService?.setUserSelectBrightness(effectiveLevel)
-            lightsService?.setLuminance(effectiveLevel)
-        } catch (_: Exception) {}
-
+        val service = lightsService
+        if (service != null) {
+            ipcExecutor.execute {
+                try {
+                    service.setUserSelectBrightness(effectiveLevel)
+                    service.setLuminance(effectiveLevel)
+                } catch (_: Exception) {}
+            }
+        }
         if (ctx != null) {
-            CarGearManager.getInstance(ctx).setAmbientLightBrightness(effectiveLevel)
+            val gearMgr = CarGearManager.getInstance(ctx)
+            if (gearMgr.isCabinHardwareReady()) {
+                gearMgr.setAmbientLightBrightness(effectiveLevel)
+            }
         }
 
         reapplyCurrentBrightness()
@@ -537,16 +605,23 @@ object AmbientLightManager {
             return
         }
         val ctx = appContext
-        try {
-            lightsService?.setControlSwitch(SWITCH_TYPE_ATMOSPHERE_LAMP, true)
-            lightsService?.setControlSwitch(SWITCH_TYPE_MUSIC_RHYTHM, enabled)
-            AppLogger.i(TAG, "setMusicRhythmEnabled (AIDL): $enabled")
-        } catch (e: Exception) {
-            AppLogger.e(TAG, "setMusicRhythmEnabled AIDL 失败: ${e.message}")
+        val service = lightsService
+        if (service != null) {
+            ipcExecutor.execute {
+                try {
+                    service.setControlSwitch(SWITCH_TYPE_ATMOSPHERE_LAMP, true)
+                    service.setControlSwitch(SWITCH_TYPE_MUSIC_RHYTHM, enabled)
+                } catch (e: Exception) {
+                    AppLogger.e(TAG, "setMusicRhythmEnabled AIDL 失败: ${e.message}")
+                }
+            }
         }
         // CAN 通道确保氛围灯总开关始终保持开启(2=ON)，绝不关闭总开关
         if (ctx != null) {
-            CarGearManager.getInstance(ctx).setAmbientLightSwitch(true)
+            val gearMgr = CarGearManager.getInstance(ctx)
+            if (gearMgr.isCabinHardwareReady()) {
+                gearMgr.setAmbientLightSwitch(true)
+            }
         }
     }
 
@@ -557,6 +632,22 @@ object AmbientLightManager {
      * rawLevel 10 达到用户设定的最高上限 maxAllowedLevel，rawLevel 1 达到波谷 1 级。
      */
     fun setLuminance(level: Int) {
+        if (_isPreempted.value) {
+            // 🛡️ 原车高优交互中（小欧语音蓝色流光、空调温控流光、电话绿色闪烁等），小欧屏全面静默避让
+            // 但如果被抢占超过 8 秒且当前无活跃通话，触发死锁超时看门狗强制打破死锁
+            val elapsed = SystemClock.uptimeMillis() - preemptTimestampMs
+            val isCallActive = try {
+                appContext?.let { CarCallManager.getInstance(it).getCurrentCallInfo().isCallActive } == true
+            } catch (_: Exception) { false }
+
+            if (elapsed > 8000L && !isCallActive) {
+                AppLogger.w(TAG, "🛡️ 抢占超时看门狗触发 (已持续 ${elapsed}ms 未恢复, 原原因: $currentPreemptionReason)，强制打破死锁重新接管")
+                reclaim("抢占超时看门狗强制恢复")
+            } else {
+                return
+            }
+        }
+
         isStandbyRestore = (level == -1)
         val rawLevel = if (level == -1) {
             (_effectiveBaseBrightnessPercent.value / 10.0f).roundToInt().coerceIn(1, 10)
@@ -585,50 +676,33 @@ object AmbientLightManager {
             0
         }
 
-        if (_isPreempted.value) {
-            // 同步更新预期亮度状态，确保日志与抢占恢复后状态一致，但不下发硬件
-            _currentLuminance.value = scaledLevel
-            // 🛡️ 原车高优交互中（小欧语音蓝色流光、空调温控流光、电话绿色闪烁等），小欧屏全面静默避让
-            // 但如果被抢占超过 8 秒且当前无活跃通话，触发死锁超时看门狗强制打破死锁
-            val elapsed = SystemClock.uptimeMillis() - preemptTimestampMs
-            val isCallActive = try {
-                appContext?.let { CarCallManager.getInstance(it).getCurrentCallInfo().isCallActive } == true
-            } catch (_: Exception) { false }
-
-            if (elapsed > 8000L && !isCallActive) {
-                AppLogger.w(TAG, "🛡️ 抢占超时看门狗触发 (已持续 ${elapsed}ms 未恢复, 原原因: $currentPreemptionReason)，强制打破死锁重新接管")
-                reclaim("抢占超时看门狗强制恢复")
-            } else {
-                return
-            }
-        }
-
         val ctx = appContext
-
-        // 通道 1: AIDL 律动亮度 (原厂酷狗同款官方接口，直通 SmartLightsServer)
-        var aidlSuccess = false
-        try {
-            if (lightsService != null) {
-                lightsService?.setLuminance(scaledLevel)
-                if (level == -1 && scaledLevel > 0) {
-                    lightsService?.setUserSelectBrightness(scaledLevel)
+        val service = lightsService
+        val aidlSuccess = service != null
+        if (service != null) {
+            val isRestore = (level == -1)
+            ipcExecutor.execute {
+                try {
+                    service.setLuminance(scaledLevel)
+                    if (isRestore && scaledLevel > 0) {
+                        service.setUserSelectBrightness(scaledLevel)
+                    }
+                } catch (e: Exception) {
+                    AppLogger.d(TAG, "AIDL setLuminance 异常: ${e.message}")
                 }
-                aidlSuccess = true
             }
-        } catch (e: Exception) {
-            AppLogger.d(TAG, "AIDL setLuminance 异常: ${e.message}")
         }
 
-        // 通道 2: CAN 硬件直控
-        // 注意：律动期间严禁高频写入 0x2140f3e5，防止污染用户持久化菜单
+        // 通道 2: CAN 硬件直控（仅在存在实车 CarCabinManager 时下发，避免 PAD/模拟平台无效排队）
         if (ctx != null) {
-            val canBrightness = if (scaledLevel <= 0) 1 else scaledLevel
-            if (level == -1) {
-                // 恢复待机常亮状态: 全寄存器同步复位
-                CarGearManager.getInstance(ctx).setAmbientLightBrightness(canBrightness)
-            } else if (!aidlSuccess) {
-                // AIDL 未连通时的律动 CAN 保底：仅写入律动物理亮度，不污染用户持久化菜单
-                CarGearManager.getInstance(ctx).setAmbientLightRhythmBrightness(canBrightness)
+            val gearMgr = CarGearManager.getInstance(ctx)
+            if (gearMgr.isCabinHardwareReady()) {
+                val canBrightness = if (scaledLevel <= 0) 1 else scaledLevel
+                if (level == -1) {
+                    gearMgr.setAmbientLightBrightness(canBrightness)
+                } else if (!aidlSuccess) {
+                    gearMgr.setAmbientLightRhythmBrightness(canBrightness)
+                }
             }
         }
 
@@ -649,21 +723,25 @@ object AmbientLightManager {
         }
 
         val ctx = appContext
-
-        // 通道 1: AIDL (先关停原车随机颜色抢占，再下发主色)
-        try {
-            lightsService?.setControlSwitch(SWITCH_TYPE_COLOR_RANDOM, false)
-            lightsService?.setMusicColorRandomMode(false)
-            lightsService?.setUserSelectColor(safeIdx)
-            lightsService?.setColorSelector(safeIdx, false)
-            AppLogger.i(TAG, "AIDL 下发基色成功: $safeIdx (已关闭原车随机抢占)")
-        } catch (e: Exception) {
-            AppLogger.d(TAG, "AIDL setColorSelector 异常: ${e.message}")
+        val service = lightsService
+        if (service != null) {
+            ipcExecutor.execute {
+                try {
+                    service.setControlSwitch(SWITCH_TYPE_COLOR_RANDOM, false)
+                    service.setMusicColorRandomMode(false)
+                    service.setUserSelectColor(safeIdx)
+                    service.setColorSelector(safeIdx, false)
+                } catch (e: Exception) {
+                    AppLogger.d(TAG, "AIDL setColorSelector 异常: ${e.message}")
+                }
+            }
         }
 
-        // 通道 2: CAN 硬件直控 (0x2140f3e4 + 0x2141f3d5 area=0)
         if (ctx != null) {
-            CarGearManager.getInstance(ctx).setAmbientLightColor(safeIdx)
+            val gearMgr = CarGearManager.getInstance(ctx)
+            if (gearMgr.isCabinHardwareReady()) {
+                gearMgr.setAmbientLightColor(safeIdx)
+            }
         }
 
         _currentColorIndex.value = safeIdx
@@ -673,12 +751,15 @@ object AmbientLightManager {
      * 开启/关闭原车随机色彩渐变呼吸模式
      */
     fun setMusicColorRandomMode(enable: Boolean) {
-        try {
-            lightsService?.setControlSwitch(SWITCH_TYPE_COLOR_RANDOM, enable)
-            lightsService?.setMusicColorRandomMode(enable)
-            AppLogger.i(TAG, "setMusicColorRandomMode: $enable (同步设置 SWITCH_TYPE_COLOR_RANDOM=$enable)")
-        } catch (e: Exception) {
-            AppLogger.e(TAG, "setMusicColorRandomMode 失败: ${e.message}")
+        val service = lightsService ?: return
+        ipcExecutor.execute {
+            try {
+                service.setControlSwitch(SWITCH_TYPE_COLOR_RANDOM, enable)
+                service.setMusicColorRandomMode(enable)
+                AppLogger.i(TAG, "setMusicColorRandomMode: $enable (同步设置 SWITCH_TYPE_COLOR_RANDOM=$enable)")
+            } catch (e: Exception) {
+                AppLogger.e(TAG, "setMusicColorRandomMode 失败: ${e.message}")
+            }
         }
     }
 
@@ -689,12 +770,22 @@ object AmbientLightManager {
         val safeB = brightness.coerceIn(1, 10)
         setCustomBrightnessPercent(safeB * 10)
         val scaledB = if (effectiveNightMode) max(1, (safeB * 0.5f).toInt()) else safeB
-        try {
-            lightsService?.setUserSelectBrightness(scaledB)
-        } catch (e: Exception) {
-            AppLogger.d(TAG, "setUserSelectBrightness 失败: ${e.message}")
+        val service = lightsService
+        if (service != null) {
+            ipcExecutor.execute {
+                try {
+                    service.setUserSelectBrightness(scaledB)
+                } catch (e: Exception) {
+                    AppLogger.d(TAG, "setUserSelectBrightness 失败: ${e.message}")
+                }
+            }
         }
-        appContext?.let { CarGearManager.getInstance(it).setAmbientLightBrightness(scaledB) }
+        appContext?.let {
+            val gearMgr = CarGearManager.getInstance(it)
+            if (gearMgr.isCabinHardwareReady()) {
+                gearMgr.setAmbientLightBrightness(scaledB)
+            }
+        }
     }
 
     /**
@@ -702,14 +793,24 @@ object AmbientLightManager {
      */
     fun setUserSelectColor(colorIndex: Int) {
         val safeC = colorIndex.coerceIn(1, 64)
-        try {
-            lightsService?.setControlSwitch(SWITCH_TYPE_COLOR_RANDOM, false)
-            lightsService?.setMusicColorRandomMode(false)
-            lightsService?.setUserSelectColor(safeC)
-        } catch (e: Exception) {
-            AppLogger.d(TAG, "setUserSelectColor 失败: ${e.message}")
+        val service = lightsService
+        if (service != null) {
+            ipcExecutor.execute {
+                try {
+                    service.setControlSwitch(SWITCH_TYPE_COLOR_RANDOM, false)
+                    service.setMusicColorRandomMode(false)
+                    service.setUserSelectColor(safeC)
+                } catch (e: Exception) {
+                    AppLogger.d(TAG, "setUserSelectColor 失败: ${e.message}")
+                }
+            }
         }
-        appContext?.let { CarGearManager.getInstance(it).setAmbientLightColor(safeC) }
+        appContext?.let {
+            val gearMgr = CarGearManager.getInstance(it)
+            if (gearMgr.isCabinHardwareReady()) {
+                gearMgr.setAmbientLightColor(safeC)
+            }
+        }
     }
 
     /**
@@ -717,8 +818,14 @@ object AmbientLightManager {
      */
     fun restoreDefaultLight() {
         isMusicRhythmActive = false
-        setLuminance(-1)
+        isStandbyRestore = true
         val baseP = _effectiveBaseBrightnessPercent.value
+        if (_isPreempted.value) {
+            AppLogger.i(TAG, "原车抢占避让中，已记录恢复默认常亮 (基准=$baseP%, 夜间=$effectiveNightMode)，待抢占解除后同步")
+            setLuminance(-1)
+            return
+        }
+        setLuminance(-1)
         val actualL = _currentLuminance.value
         AppLogger.i(TAG, "恢复氛围灯默认常亮状态 (基准=$baseP%, 夜间=$effectiveNightMode, 实发=$actualL 级)")
     }

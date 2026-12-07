@@ -4,6 +4,7 @@
     <!-- 网络请求 Open-Meteo 气象接口与第三方歌词源 API -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
 
     <!-- 获取车载 GPS 定位以检索当地经纬度 -->
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
@@ -39,6 +40,7 @@
     <uses-permission android:name="android.car.permission.CAR_INFO" />
     <uses-permission android:name="android.car.permission.CAR_ENERGY" />
     <uses-permission android:name="android.car.permission.CAR_EXTERIOR_ENVIRONMENT" />
+    <uses-permission android:name="android.car.permission.CAR_TIRES" />
 
     <!-- 软件应用内自动更新与安装 APK 权限 -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
@@ -106,12 +108,15 @@
                 <action android:name="com.car.xiaoouscreen.CALL_EVENT" />
                 <action android:name="com.car.xiaoouscreen.SIMULATE_MUSIC" />
                 <action android:name="com.car.xiaoouscreen.SIMULATE_BATTERY" />
+                <action android:name="com.car.xiaoouscreen.SIMULATE_TIRE" />
                 <action android:name="com.car.xiaoouscreen.SIMULATE_TEMPS" />
                 <action android:name="com.car.xiaoouscreen.SIMULATE_GFORCE" />
                 <action android:name="com.car.xiaoouscreen.SIMULATE_MOTOR_POWER" />
                 <action android:name="com.car.xiaoouscreen.SIMULATE_RPM" />
+                <action android:name="com.car.xiaoouscreen.SIMULATE_SPEED" />
                 <action android:name="com.car.xiaoouscreen.SIMULATE_LANE_CHANGE" />
                 <action android:name="com.car.xiaoouscreen.SIMULATE_TURN_SIGNAL" />
+                <action android:name="com.car.xiaoouscreen.SIMULATE_VOICE_LISTEN" />
                 <action android:name="com.car.xiaoouscreen.SIMULATE_CLOUDEYE_EXIT" />
             </intent-filter>
         </receiver>

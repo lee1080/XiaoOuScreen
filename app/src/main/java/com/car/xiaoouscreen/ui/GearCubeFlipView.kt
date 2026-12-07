@@ -302,12 +302,11 @@ class GearCubeFlipView @JvmOverloads constructor(
     private var hasValidSnapshot = false
 
     // 徽章 3 层离屏纹理缓存 (消除 3D 透视变换下的 DashPathEffect 与 195px 字体软栅格 SW Path Mask / RenderTarget)
+    // 按档位代码 P/R/N/D 分桶缓存，彻底杜绝跨档双面绘制时单槽位缓存每帧 recycle + createBitmap 抖动
     private val emblemHalfSize = 180f
     private var cachedOuterRingBmp: Bitmap? = null
-    private var cachedSecRingBmp: Bitmap? = null
-    private var cachedSecRingKey: String = ""
-    private var cachedCenterEmblemBmp: Bitmap? = null
-    private var cachedCenterEmblemKey: String = ""
+    private val cachedSecRingBmps = HashMap<String, Bitmap>(4)
+    private val cachedCenterEmblemBmps = HashMap<String, Bitmap>(4)
 
     private fun ensureOuterRingBmp(): Bitmap {
         cachedOuterRingBmp?.takeIf { !it.isRecycled }?.let { return it }
@@ -336,10 +335,7 @@ class GearCubeFlipView @JvmOverloads constructor(
     }
 
     private fun ensureSecRingBmp(theme: GearTheme): Bitmap {
-        if (cachedSecRingKey == theme.code) {
-            cachedSecRingBmp?.takeIf { !it.isRecycled }?.let { return it }
-        }
-        cachedSecRingBmp?.let { if (!it.isRecycled) it.recycle() }
+        cachedSecRingBmps[theme.code]?.takeIf { !it.isRecycled }?.let { return it }
         val size = (emblemHalfSize * 2f).toInt()
         val cx = LOGICAL_WIDTH / 2f
         val cy = LOGICAL_HEIGHT / 2f
@@ -358,16 +354,12 @@ class GearCubeFlipView @JvmOverloads constructor(
         c.drawCircle(cx + starDist, cy + starDist, 3.5f, starDotsPaint)
         c.drawCircle(cx - starDist, cy - starDist, 3.5f, starDotsPaint)
 
-        cachedSecRingKey = theme.code
-        cachedSecRingBmp = bmp
+        cachedSecRingBmps[theme.code] = bmp
         return bmp
     }
 
     private fun ensureCenterEmblemBmp(theme: GearTheme): Bitmap {
-        if (cachedCenterEmblemKey == theme.code) {
-            cachedCenterEmblemBmp?.takeIf { !it.isRecycled }?.let { return it }
-        }
-        cachedCenterEmblemBmp?.let { if (!it.isRecycled) it.recycle() }
+        cachedCenterEmblemBmps[theme.code]?.takeIf { !it.isRecycled }?.let { return it }
         val size = (emblemHalfSize * 2f).toInt()
         val cx = LOGICAL_WIDTH / 2f
         val cy = LOGICAL_HEIGHT / 2f
@@ -387,8 +379,7 @@ class GearCubeFlipView @JvmOverloads constructor(
 
         draw3DGearLetter(c, theme.code, cx, cy, theme, 1f, 1f)
 
-        cachedCenterEmblemKey = theme.code
-        cachedCenterEmblemBmp = bmp
+        cachedCenterEmblemBmps[theme.code] = bmp
         return bmp
     }
 
@@ -817,12 +808,10 @@ class GearCubeFlipView @JvmOverloads constructor(
         cachedBitmap = null
         cachedOuterRingBmp?.let { if (!it.isRecycled) it.recycle() }
         cachedOuterRingBmp = null
-        cachedSecRingBmp?.let { if (!it.isRecycled) it.recycle() }
-        cachedSecRingBmp = null
-        cachedSecRingKey = ""
-        cachedCenterEmblemBmp?.let { if (!it.isRecycled) it.recycle() }
-        cachedCenterEmblemBmp = null
-        cachedCenterEmblemKey = ""
+        cachedSecRingBmps.values.forEach { if (!it.isRecycled) it.recycle() }
+        cachedSecRingBmps.clear()
+        cachedCenterEmblemBmps.values.forEach { if (!it.isRecycled) it.recycle() }
+        cachedCenterEmblemBmps.clear()
     }
 
     private fun cancelAllAnimators() {

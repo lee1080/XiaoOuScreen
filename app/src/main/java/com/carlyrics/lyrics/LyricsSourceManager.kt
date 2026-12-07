@@ -27,6 +27,20 @@ object LyricsSourceManager {
     private const val PREFS_NAME = "lyrics_sources_prefs"
     private const val KEY_ENABLED_PREFIX = "enabled_"
     private const val KEY_ORDER_LIST = "sources_order"
+    private const val KEY_CLEANED_THIRD_PARTY_BUILTIN_V1 = "cleaned_third_party_builtin_v1"
+    private const val KEY_SUBSCRIPTION_URL = "subscription_source_url"
+    private const val KEY_SUBSCRIPTION_UPDATED_AT = "subscription_updated_at"
+
+    private val LEGACY_THIRD_PARTY_BUILTIN_IDS = listOf(
+        "applemusic_official",
+        "kugou_official",
+        "kuwo_official",
+        "lrclib_public",
+        "migu_official",
+        "netease_official",
+        "qishui_official",
+        "qqmusic_official"
+    )
 
     private lateinit var appContext: Context
     private lateinit var prefs: SharedPreferences
@@ -48,6 +62,7 @@ object LyricsSourceManager {
             if (!sourcesDir.exists()) {
                 sourcesDir.mkdirs()
             }
+            cleanupLegacyThirdPartyAssetsOnce()
             syncBuiltinSourcesFromAssets()
             reloadSources()
             isInitialized = true
@@ -55,15 +70,35 @@ object LyricsSourceManager {
     }
 
     /**
-     * 同步或无感升级 APK 内置的默认歌词源 (若本地缺失或内置版本高于本地，则自动更新，保留用户开关状态)
+     * 一次性迁移清理历史版本随 APK 自动解包的三方歌词源脚本（仅执行一次，不影响用户后续手动导入）。
+     */
+    private fun cleanupLegacyThirdPartyAssetsOnce() {
+        if (prefs.getBoolean(KEY_CLEANED_THIRD_PARTY_BUILTIN_V1, false)) return
+        try {
+            val editor = prefs.edit()
+            for (legacyId in LEGACY_THIRD_PARTY_BUILTIN_IDS) {
+                val f = File(sourcesDir, "$legacyId.js")
+                if (f.exists()) {
+                    f.delete()
+                }
+                editor.remove(KEY_ENABLED_PREFIX + legacyId)
+            }
+            editor.putBoolean(KEY_CLEANED_THIRD_PARTY_BUILTIN_V1, true)
+            editor.apply()
+            AppLogger.i(TAG, "已完成历史内置三方歌词源一次性清理，仅保留内置 GD 源")
+        } catch (e: Exception) {
+            AppLogger.w(TAG, "清理历史内置三方源异常: ${e.message}")
+        }
+    }
+
+    /**
+     * 同步或无感升级 APK 内置的默认歌词源（合规范：除 GD 源外不内置任何三方源）
      */
     private fun syncBuiltinSourcesFromAssets() {
         try {
             val assetManager = appContext.assets
             val builtinFiles = listOf("gdstudio.js")
-            val assetFiles = (assetManager.list("lyrics_sources")?.toList() ?: emptyList()).plus(builtinFiles).distinct()
-            for (filename in assetFiles) {
-                if (!filename.endsWith(".js")) continue
+            for (filename in builtinFiles) {
                 val script = try {
                     assetManager.open("lyrics_sources/$filename").bufferedReader().use { it.readText() }
                 } catch (_: Exception) { continue }
@@ -357,6 +392,225 @@ object LyricsSourceManager {
             prefs.edit().putString(KEY_ORDER_LIST, gson.toJson(orderedIds)).apply()
             reloadSources()
         }
+    }
+
+    /**
+     * 获取已记录的在线歌词源订阅/导入链接
+     */
+    fun getSavedSubscriptionUrl(): String {
+        if (!::prefs.isInitialized) return ""
+        return prefs.getString(KEY_SUBSCRIPTION_URL, "")?.trim() ?: ""
+    }
+
+    /**
+     * 记录最近一次成功解析/导入的歌词源链接，便于后续手动点击“更新”
+     */
+    fun saveSubscriptionUrl(url: String) {
+        val trimmed = url.trim()
+        if (trimmed.isBlank() || !::prefs.isInitialized) return
+        prefs.edit()
+            .putString(KEY_SUBSCRIPTION_URL, trimmed)
+            .putLong(KEY_SUBSCRIPTION_UPDATED_AT, System.currentTimeMillis())
+            .apply()
+    }
+
+    fun getSubscriptionUpdatedAt(): Long {
+        if (!::prefs.isInitialized) return 0L
+        return prefs.getLong(KEY_SUBSCRIPTION_UPDATED_AT, 0L)
+    }
+
+    /**
+     * 将任意网络响应字节流智能识别为独立歌词源列表：
+     * - ZIP 压缩包（PK 魔数 / Content-Type / .zip 后缀）：自动解压出所有独立 .js 歌词源
+     * - JSON 合集（{ 或 [ 开头）：解析为合集列表
+     * - 单个 JS 脚本：解析头部元数据并包装为单元素列表
+     */
+    fun parseBytesAsSources(
+        bytes: ByteArray,
+        sourceUrl: String,
+        contentType: String? = null
+    ): Result<List<LyricsSourceItem>> {
+        if (bytes.isEmpty()) {
+            return Result.failure(IllegalArgumentException("目标 URL 返回内容为空"))
+        }
+
+        val isZipMagic = bytes.size >= 4 &&
+            bytes[0] == 0x50.toByte() &&
+            bytes[1] == 0x4B.toByte() &&
+            (bytes[2] == 0x03.toByte() || bytes[2] == 0x05.toByte() || bytes[2] == 0x07.toByte())
+        val cleanUrlPath = sourceUrl.substringBefore("?").substringBefore("#")
+        val isZipType = contentType?.contains("zip", ignoreCase = true) == true
+        val isZipExt = cleanUrlPath.endsWith(".zip", ignoreCase = true)
+
+        if (isZipMagic || isZipType || isZipExt) {
+            val zipName = cleanUrlPath.substringAfterLast("/").ifBlank { "remote_sources.zip" }
+            return parseCollectionFromZip(ByteArrayInputStream(bytes), zipName).map { col ->
+                col.sources ?: emptyList()
+            }
+        }
+
+        val trimmedBody = bytes.toString(Charsets.UTF_8).trim()
+        if (trimmedBody.isBlank()) {
+            return Result.failure(IllegalArgumentException("目标 URL 返回文本为空"))
+        }
+
+        return if (trimmedBody.startsWith("{") || trimmedBody.startsWith("[")) {
+            parseCollectionJson(trimmedBody).map { col ->
+                col.sources ?: emptyList()
+            }
+        } else {
+            val defaultId = cleanUrlPath.substringAfterLast("/").ifBlank { "custom_source" }
+            val meta = LyricsSourceRunner.parseMetadata(trimmedBody, defaultId)
+            Result.success(
+                listOf(
+                    LyricsSourceItem(
+                        id = meta.id,
+                        name = meta.name,
+                        version = meta.version,
+                        author = meta.author,
+                        description = meta.description,
+                        url = sourceUrl,
+                        script = trimmedBody
+                    )
+                )
+            )
+        }
+    }
+
+    /**
+     * 从指定 URL 拉取并解析歌词源列表（自动兼容 .zip 压缩包、.json 合集与单 .js 脚本）
+     * @param bypassCache 为 true 时追加防缓存参数与请求头，避免 CDN 返回旧缓存
+     */
+    suspend fun parseSourcesFromUrl(
+        url: String,
+        bypassCache: Boolean = false
+    ): Result<List<LyricsSourceItem>> = withContext(Dispatchers.IO) {
+        val trimmedUrl = url.trim()
+        if (!trimmedUrl.startsWith("http://", ignoreCase = true) &&
+            !trimmedUrl.startsWith("https://", ignoreCase = true)
+        ) {
+            return@withContext Result.failure(IllegalArgumentException("请输入以 http:// 或 https:// 开头的有效 URL"))
+        }
+
+        val requestUrl = if (bypassCache) {
+            val sep = if (trimmedUrl.contains("?")) "&" else "?"
+            "${trimmedUrl}${sep}_t=${System.currentTimeMillis()}"
+        } else {
+            trimmedUrl
+        }
+
+        return@withContext try {
+            val reqBuilder = Request.Builder()
+                .url(requestUrl)
+                .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+                .header("Accept", "*/*")
+            if (bypassCache) {
+                reqBuilder.header("Cache-Control", "no-cache")
+            }
+            LyricsSourceRunner.client.newCall(reqBuilder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    return@use Result.failure(IllegalStateException("HTTP 状态码: ${resp.code}"))
+                }
+                val bytes = resp.body?.bytes() ?: ByteArray(0)
+                val contentType = resp.header("Content-Type")
+                parseBytesAsSources(bytes, trimmedUrl, contentType)
+            }
+        } catch (e: Exception) {
+            AppLogger.e(TAG, "parseSourcesFromUrl 异常 ($trimmedUrl): ${e.message}", e)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * 批量保存解析出的歌词源条目，返回实际保存成功的列表
+     */
+    suspend fun importItems(
+        items: List<LyricsSourceItem>,
+        collectionUrl: String? = null,
+        preserveExistingEnabled: Boolean = false
+    ): List<LyricsSource> = withContext(Dispatchers.IO) {
+        val existingEnabledMap = if (preserveExistingEnabled) {
+            getAllSources().associate { it.id to it.isEnabled }
+        } else {
+            emptyMap()
+        }
+        val imported = mutableListOf<LyricsSource>()
+
+        for (item in items) {
+            try {
+                var script = item.script?.trim() ?: ""
+                val itemUrl = item.url?.trim() ?: ""
+                if (script.isBlank() && itemUrl.isNotBlank()) {
+                    val dlUrl = resolveSourceDownloadUrl(itemUrl, item.id, item.name, collectionUrl)
+                    if (dlUrl.isNotBlank()) {
+                        script = fetchUrlStringWithRetry(dlUrl)?.trim().orEmpty()
+                    }
+                }
+                val rawId = item.id?.trim().orEmpty()
+                if (script.isNotBlank()) {
+                    val fallbackId = rawId.ifBlank { "src_${System.currentTimeMillis()}" }
+                    val parsed = LyricsSourceRunner.parseMetadata(script, fallbackId)
+                    val finalId = rawId.ifBlank { parsed.id }
+                    val enabled = existingEnabledMap[finalId] ?: true
+                    val meta = parsed.copy(
+                        id = finalId,
+                        name = item.name?.takeIf { it.isNotBlank() }?.trim() ?: parsed.name,
+                        version = item.version?.takeIf { it.isNotBlank() }?.trim() ?: parsed.version,
+                        author = item.author?.takeIf { it.isNotBlank() }?.trim() ?: parsed.author,
+                        description = item.description?.takeIf { it.isNotBlank() }?.trim() ?: parsed.description,
+                        url = itemUrl.ifBlank { parsed.url },
+                        isEnabled = enabled
+                    )
+                    if (saveSource(meta)) {
+                        imported.add(meta)
+                    }
+                } else if (rawId.isNotBlank()) {
+                    val enabled = existingEnabledMap[rawId] ?: true
+                    val meta = LyricsSource(
+                        id = rawId,
+                        name = item.name ?: rawId,
+                        version = item.version ?: "1.0.0",
+                        author = item.author ?: "",
+                        description = item.description ?: "",
+                        script = "",
+                        url = itemUrl,
+                        isEnabled = enabled
+                    )
+                    if (saveSource(meta)) {
+                        imported.add(meta)
+                    }
+                }
+            } catch (e: Exception) {
+                AppLogger.e(TAG, "importItems 单条保存失败 (${item.name ?: item.id}): ${e.message}", e)
+            }
+        }
+        imported
+    }
+
+    /**
+     * 从已记录的订阅链接手动拉取并覆盖更新至最新歌词源
+     */
+    suspend fun updateFromSubscriptionUrl(
+        url: String = getSavedSubscriptionUrl()
+    ): Result<List<LyricsSource>> = withContext(Dispatchers.IO) {
+        val targetUrl = url.trim()
+        if (targetUrl.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("尚未记录歌词源订阅链接"))
+        }
+        val itemsResult = parseSourcesFromUrl(targetUrl, bypassCache = true)
+        if (itemsResult.isFailure) {
+            return@withContext Result.failure(itemsResult.exceptionOrNull() ?: IllegalStateException("解析失败"))
+        }
+        val items = itemsResult.getOrNull().orEmpty()
+        if (items.isEmpty()) {
+            return@withContext Result.failure(IllegalStateException("订阅链接未返回任何有效歌词源"))
+        }
+        val updated = importItems(items, collectionUrl = targetUrl, preserveExistingEnabled = true)
+        if (updated.isEmpty()) {
+            return@withContext Result.failure(IllegalStateException("未能保存任何更新后的歌词源"))
+        }
+        saveSubscriptionUrl(targetUrl)
+        Result.success(updated)
     }
 
     /**

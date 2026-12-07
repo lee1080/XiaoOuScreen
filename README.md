@@ -34,9 +34,18 @@
 4. **车载通话状态机**：
    - 监听车载电话呼入、通话中与挂断事件，自动触发呼叫波纹动效与手机号码脱敏展示。
 
-5. **新拟物风格设置中心 (Jetpack Compose)**：
+5. **新拟物风格设置中心 (Jetpack Compose) 与手机端远程控制**：
    - 针对车载触控优化的 Neu-morphism（新拟物凹凸质感）控制面板。
    - 支持天气源切换、API Key 配置、全屏歌词排版调节、开机自启托管、源管理及关于信息。
+   - **手机扫码远程配置**：内置局域网 HTTP 控制台（`assets/mobile_settings/` + `remote/`），支持手机扫码实时调节车机端设置。
+
+6. **插槽化副屏仪表与萌宠生态 (Slot + libpag)**：
+   - **多维行车仪表插槽**：支持车速（对齐仪表表显）、G-Force 重力雷达、转速、电机功率、四轮实时胎压与胎温、车外/座舱双温对比温差进度条等自由组合排布。
+   - **可爱萌宠伴驾**：基于腾讯 `libpag` 矢量动效引擎，随音乐播放、通话、车辆信号触发对应萌宠状态联动，支持工坊在线下载扩展。
+   - **方向盘方控切歌仲裁**：精准仲裁方向盘上一曲/下一曲按键事件，并在通话与欢迎页自动避让。
+
+7. **Native 层请求签名与防篡改安全机制**：
+   - 工坊下载等接口采用 `libxiaoou_sign.so` (C++ JNI) 执行 HMAC-SHA256 签名，并在 Native 层校验调用方包名与 APK 签名证书 SHA-256 指纹，用后立即擦除栈上密钥内存。
 
 ---
 
@@ -139,12 +148,14 @@
 ```text
 XiaoOuScreen/
 ├── app/
-│   ├── src/main/aidl/              # 车机系统中间件通信 AIDL 接口定义
-│   ├── src/main/assets/            # 科技感字体与内置歌词源解析脚本
+│   ├── src/main/aidl/              # 车机系统中间件与氛围灯通信 AIDL 接口定义
+│   ├── src/main/assets/            # 科技感字体、内置歌词源脚本与手机端网页控制台
+│   ├── src/main/cpp/               # Native JNI 安全签名引擎 (libxiaoou_sign.so)
 │   ├── src/main/java/
-│   │   ├── com/car/xiaoouscreen/   # 小欧屏核心逻辑（时钟、气象、动效、服务、设置）
-│   │   └── com/carlyrics/          # 车载歌词引擎（识别、缓存、皮肤渲染、JS插件）
-│   └── src/main/res/               # 矢量资源、布局、全尺寸 PNG 图标
+│   │   ├── com/car/xiaoouscreen/   # 小欧屏核心逻辑（气象、萌宠、远程控制、安全、插槽、服务、设置）
+│   │   └── com/carlyrics/          # 车载歌词引擎（识别、缓存、皮肤渲染、JS插件、方控仲裁）
+│   ├── src/main/res/               # 矢量资源、布局、全尺寸 PNG 图标
+│   └── src/test/                   # 单元测试（胎压解析、封面取色、平台探测、LRC 解析等）
 ├── docs/                           # 说明与 28 种气象时段效果图素材
 ├── build_and_bump_release.py       # 自动化混淆加固与正式版构建脚本
 ├── build.gradle.kts                # 根构建脚本
@@ -159,7 +170,7 @@ XiaoOuScreen/
 ### 1. 开发环境要求
 - **Android Studio**：Hedgehog (2023.1.1) 或更高版本
 - **JDK**：OpenJDK 17
-- **Android SDK**：Compile SDK 34 / Target SDK 28 / Min SDK 24
+- **Android SDK & NDK**：Compile SDK 34 / Target SDK 28 / Min SDK 24 / NDK `25.2.9519653` / CMake `3.22.1`
 
 ### 2. 编译 Debug 版本
 ```bash
@@ -172,7 +183,18 @@ cd XiaoOuScreen
 ```
 生成的 APK 位于：`app/build/outputs/apk/debug/`。
 
-### 3. 正式版发行与系统公签
+### 3. Native `.so` 签名密钥与安全隔离说明
+为防止开源仓库泄露服务端凭证，涉及官网/工坊 API 鉴权的 HMAC 密钥与签名证书指纹**均不硬编码在源码中**，也不纳入公开的 GitHub 仓库：
+
+1. **构建期混淆注入**：编译时由 `app/build.gradle.kts` 读取本地 `local.properties`（或环境变量），在 `app/build/generated/xiaoou_native/include/` 自动生成带有随机掩码与盐值 XOR 混淆的 `secret_obf.h`，随后编译进 `libxiaoou_sign.so`（同时启用隐藏符号 `-fvisibility=hidden`，运行时校验包名与 APK 证书指纹，用完立即擦除栈内存）。
+2. **开箱即用降级**：公开仓库拉取后，即使未配置密钥也能**直接正常编译通过并运行全部车机端主功能**（仅需 HMAC 签名的工坊下载接口会自动降级禁用）。
+3. **可选私有配置**：如需对接自建后端并开启 Native 签名，可在被 `.gitignore` 忽略的 `local.properties` 中添加以下配置（或设置同名环境变量 `XIAOOU_APP_HMAC_SECRET` / `XIAOOU_APP_CERT_SHA256`）：
+   ```properties
+   xiaoou.appHmacSecret=你的HMAC密钥
+   xiaoou.appCertSha256=你的APK签名证书SHA256
+   ```
+
+### 4. 正式版发行与系统公签
 本项目包含车载系统级权限需求（如 `android.permission.CAR_INFO` 等），正式发行版建议配合 AOSP Platform 系统密钥签名：
 ```bash
 # 运行自动化打包脚本（自动执行 R8 深度混淆、资源压缩、版本自增与签名校验）

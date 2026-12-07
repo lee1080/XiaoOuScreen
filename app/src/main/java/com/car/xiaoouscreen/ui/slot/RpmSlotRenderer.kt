@@ -202,7 +202,10 @@ class RpmSlotRenderer : XiaoOuSlotRenderer {
 
     private fun resolveMode(ctx: XiaoOuSlotRenderContext): DisplayMode {
         return when (ctx.powertrainMode) {
-            com.car.xiaoouscreen.car.CarGearManager.PowertrainMode.EV -> DisplayMode.MOTOR_ONLY
+            com.car.xiaoouscreen.car.CarGearManager.PowertrainMode.EV -> {
+                // 混动工况兜底：即使在 EV 模式下，只要检测到发动机真实介入运转 (>= 150 RPM)，立即双显发动机与电机转速
+                if ((ctx.engineRpm ?: 0) >= 150) DisplayMode.DUAL else DisplayMode.MOTOR_ONLY
+            }
             com.car.xiaoouscreen.car.CarGearManager.PowertrainMode.HEV -> DisplayMode.DUAL
             com.car.xiaoouscreen.car.CarGearManager.PowertrainMode.PURE_ICE -> {
                 // 油车没有 EV 和混动，只显示发动机

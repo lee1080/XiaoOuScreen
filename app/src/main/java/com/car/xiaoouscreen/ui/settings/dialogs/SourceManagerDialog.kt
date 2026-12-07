@@ -30,6 +30,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -282,7 +283,10 @@ fun SourceManagerDialog(
                                                     text = src.name,
                                                     fontSize = 13.sp,
                                                     fontWeight = FontWeight.Bold,
-                                                    color = NeuColors.TextPrimary
+                                                    color = NeuColors.TextPrimary,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f, fill = false)
                                                 )
                                                 if (isDefault) {
                                                     Box(
@@ -311,6 +315,25 @@ fun SourceManagerDialog(
                                                             fontSize = 10.sp,
                                                             fontWeight = FontWeight.Bold,
                                                             color = if (src.official) Color(0xFF1D4ED8) else Color(0xFF047857)
+                                                        )
+                                                    }
+                                                }
+                                                if (src.version.isNotBlank()) {
+                                                    val vText = if (src.version.startsWith("v", ignoreCase = true)) {
+                                                        src.version
+                                                    } else {
+                                                        "v${src.version}"
+                                                    }
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .background(Color(0xFFDBEAFE), RoundedCornerShape(4.dp))
+                                                            .padding(horizontal = 5.dp, vertical = 1.dp)
+                                                    ) {
+                                                        Text(
+                                                            text = vText,
+                                                            fontSize = 10.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                            color = NeuColors.AccentBlue
                                                         )
                                                     }
                                                 }

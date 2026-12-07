@@ -71,13 +71,14 @@ class XiaoOuApplication : Application() {
         CarLyricsApplication.instance = this
         CarLyricsApplication.recognitionEngine = engine
 
-        // 2.1 初始化音乐氛围灯律动引擎
+        // 2.1 初始化音乐氛围灯律动引擎与萌宠信号协调中心
         rhythmEngine = com.car.xiaoouscreen.car.MusicRhythmEngine(this).apply {
             masterEnabled = PrefsManager.isAmbientLightSyncEnabled()
             colorSyncEnabled = PrefsManager.isAmbientLightColorSyncEnabled()
             randomColorMode = PrefsManager.isAmbientLightRandomColorEnabled()
             sensitivityPercent = PrefsManager.getAmbientLightSensitivity()
         }
+        com.car.xiaoouscreen.pet.CutePetSignalCoordinator.init(this)
 
         createNotificationChannels()
 
@@ -85,6 +86,14 @@ class XiaoOuApplication : Application() {
         engine.startMediaSessionListening()
         NotificationListenerService.onNotificationPosted = { sbn ->
             engine.processNotification(sbn)
+        }
+
+        // 3.0.1 初始化原车方向盘与实体快捷键兼容桥接
+        try {
+            com.car.xiaoouscreen.car.SteeringWheelKeyManager.getInstance(this).syncEnabledState()
+            com.car.xiaoouscreen.car.OilKeyTrunkManager.getInstance(this).syncEnabledState()
+        } catch (e: Exception) {
+            AppLogger.w("XiaoOuApp", "初始化快捷键管理器异常: ${e.message}")
         }
 
         // 3.1 监听音轨变化联动氛围灯 (曲目与封面防抖去重，避免 500ms 进度推进引发主线程重复加载与算力浪费)
@@ -95,6 +104,11 @@ class XiaoOuApplication : Application() {
             var lastCoverUrl: String? = null
             engine.currentTrack.collect { track ->
                 rhythmEngine.onTrackChanged(track)
+                val isPlaying = track?.isPlaying == true &&
+                    track.title.isNotBlank() &&
+                    !MusicRecognitionEngine.isInvalidPlaceholderTrack(track.title, track.artist)
+                val sourceDesc = if (track != null) "${track.source}:${track.packageName}:${track.title}" else "null"
+                com.car.xiaoouscreen.pet.CutePetSignalCoordinator.onMusicPlayingChanged(isPlaying, source = sourceDesc)
                 val trackKey = if (track != null) "${track.title}|${track.artist}" else null
                 val nativeLyrics = track?.nativeLyrics
                 if (nativeLyrics != null && nativeLyrics.isNotEmpty()) {
@@ -123,6 +137,7 @@ class XiaoOuApplication : Application() {
         // 4. 重型 I/O、歌词源同步、通知白名单授权全量放入 IO 线程，彻底解除主线程冷启卡顿
         appScope.launch {
             try {
+                com.car.xiaoouscreen.pet.CutePetManager.init(this@XiaoOuApplication)
                 PresetManager.init(this@XiaoOuApplication)
                 LyricsCacheManager.init(this@XiaoOuApplication)
                 LyricsSourceManager.init(this@XiaoOuApplication)
@@ -153,6 +168,7 @@ class XiaoOuApplication : Application() {
                 com.carlyrics.skin.KaraokeHelper.clearWordSpanCache()
                 com.carlyrics.lyrics.LyricsApiManager.clearPreloadCache()
                 com.carlyrics.util.LyricsCacheManager.clearMemoryCache()
+                com.car.xiaoouscreen.ui.settings.pages.clearCutePetPreviewCache()
             } catch (_: Exception) {}
         } else if (level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
             level == ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
@@ -177,6 +193,7 @@ class XiaoOuApplication : Application() {
             com.carlyrics.skin.KaraokeHelper.clearWordSpanCache()
             com.carlyrics.lyrics.LyricsApiManager.clearPreloadCache()
             com.carlyrics.util.LyricsCacheManager.clearMemoryCache()
+            com.car.xiaoouscreen.ui.settings.pages.clearCutePetPreviewCache()
         } catch (_: Exception) {}
     }
 

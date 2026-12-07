@@ -57,9 +57,20 @@ class XiaoOuSlotRenderContext {
     var motorPeakRpm: Int = 0
     var powertrainMode: com.car.xiaoouscreen.car.CarGearManager.PowertrainMode = com.car.xiaoouscreen.car.CarGearManager.PowertrainMode.PURE_ICE
 
+    // 实时车速与变速箱在档数据（供实时车速模块使用）
+    var vehicleSpeedKmh: Float = 0f
+    var vehicleSpeedValid: Boolean = true
+    var tcuActualGear: Int? = null          // 变速箱物理档位 1..7/8
+    var tcuTargetGear: Int? = null          // 换挡目标档位
+    var transmissionGearLabel: String = "P" // "P", "R", "N", "D1"~"D7", "M1"~"M6"
+    var leverGearLabel: String = "P"        // "P", "R", "N", "D", "M"
+
     // 当前档位（如 "P", "R", "N", "D"），供功率表判断是否处于停车驻车状态
     var currentGear: String = "P"
     val isParked: Boolean get() = currentGear.equals("P", ignoreCase = true) || currentGear.equals("N", ignoreCase = true)
+
+    // 实时四轮胎压与轮胎温度（供胎压监测模块使用）
+    var tireInfo: com.car.xiaoouscreen.car.TirePressureInfo = com.car.xiaoouscreen.car.TirePressureInfo()
 
     // 标记当前区域在歌词模式下是否需要绘制小时间（避免 A/C 同为天气时重复绘制或完全缺失）
     var showSmallTimeInWeatherSlot: Boolean = true
@@ -79,6 +90,11 @@ interface XiaoOuSlotRenderer {
      * 当底层业务数据变更时通知渲染器标记缓存失效
      */
     fun invalidateData() {}
+
+    /**
+     * 控制动态槽位（如 PAG 萌宠）的播放/休眠状态，不可见时自动停帧降耗
+     */
+    fun setPlaybackActive(active: Boolean) {}
 
     /**
      * 在指定区域 [region] 内绘制模块内容

@@ -26,6 +26,9 @@ class QWeatherConfigManager(context: Context) {
 
     private val prefs: SharedPreferences =
         deContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val ioExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "QWeatherConfig-IO").apply { isDaemon = true }
+    }
 
     init {
         ensureRestoredFromLegacyOrLocalBackup()
@@ -34,15 +37,15 @@ class QWeatherConfigManager(context: Context) {
     var isEnabled: Boolean
         get() = prefs.getBoolean(KEY_IS_ENABLED, false)
         set(value) {
-            prefs.edit().putBoolean(KEY_IS_ENABLED, value).commit()
-            syncMirrorAndLocalFiles()
+            prefs.edit().putBoolean(KEY_IS_ENABLED, value).apply()
+            syncMirrorAndLocalFilesAsync()
         }
 
     var apiKey: String
         get() = prefs.getString(KEY_API_KEY, "") ?: ""
         set(value) {
-            prefs.edit().putString(KEY_API_KEY, value.trim()).commit()
-            syncMirrorAndLocalFiles()
+            prefs.edit().putString(KEY_API_KEY, value.trim()).apply()
+            syncMirrorAndLocalFilesAsync()
         }
 
     var apiHost: String
@@ -52,22 +55,22 @@ class QWeatherConfigManager(context: Context) {
         }
         set(value) {
             val cleaned = cleanHost(value)
-            prefs.edit().putString(KEY_API_HOST, cleaned.ifBlank { DEFAULT_HOST }).commit()
-            syncMirrorAndLocalFiles()
+            prefs.edit().putString(KEY_API_HOST, cleaned.ifBlank { DEFAULT_HOST }).apply()
+            syncMirrorAndLocalFilesAsync()
         }
 
     var isConnected: Boolean
         get() = prefs.getBoolean(KEY_IS_CONNECTED, false)
         set(value) {
-            prefs.edit().putBoolean(KEY_IS_CONNECTED, value).commit()
-            syncMirrorAndLocalFiles()
+            prefs.edit().putBoolean(KEY_IS_CONNECTED, value).apply()
+            syncMirrorAndLocalFilesAsync()
         }
 
     var lastTestResult: String
         get() = prefs.getString(KEY_LAST_TEST_RESULT, DEFAULT_TEST_RESULT) ?: DEFAULT_TEST_RESULT
         set(value) {
-            prefs.edit().putString(KEY_LAST_TEST_RESULT, value).commit()
-            syncMirrorAndLocalFiles()
+            prefs.edit().putString(KEY_LAST_TEST_RESULT, value).apply()
+            syncMirrorAndLocalFilesAsync()
         }
 
     fun isConfigured(): Boolean = apiKey.isNotBlank()
@@ -77,8 +80,12 @@ class QWeatherConfigManager(context: Context) {
         prefs.edit()
             .putString(KEY_API_KEY, key.trim())
             .putString(KEY_API_HOST, cleanedHost)
-            .commit()
-        syncMirrorAndLocalFiles()
+            .apply()
+        syncMirrorAndLocalFilesAsync()
+    }
+
+    private fun syncMirrorAndLocalFilesAsync() {
+        ioExecutor.execute { syncMirrorAndLocalFiles() }
     }
 
     /**

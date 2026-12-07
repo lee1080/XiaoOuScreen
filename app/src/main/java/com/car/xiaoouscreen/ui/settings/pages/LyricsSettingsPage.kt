@@ -71,6 +71,8 @@ fun LyricsSettingsPage(
     onToggleSourceEnabled: (String) -> Unit,
     onReorderSources: (List<String>) -> Unit = {},
     onOpenSourceManagerDialog: () -> Unit,
+    onUpdateSourcesFromUrl: () -> Unit = {},
+    onPreferTranslationChange: (Boolean) -> Unit = {},
     onToggleShowDefaultClockWhenNoLyrics: (Boolean) -> Unit = {},
     onTimeOffsetChange: (Int) -> Unit,
     onSaveCustomLyricUrl: (String) -> Unit,
@@ -187,6 +189,47 @@ fun LyricsSettingsPage(
                     )
                 }
 
+                // 已记录的订阅链接栏：支持直接点击链接旁的“更新”按钮手动更新至最新歌词源
+                if (state.savedSourceUrl.isNotBlank()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .neuInset(cornerRadius = 10.dp)
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = "已记录订阅链接",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = NeuColors.TextSecondary
+                            )
+                            Text(
+                                text = state.savedSourceUrl,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = NeuColors.TextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        NeuButton(
+                            text = if (state.isUpdatingSources) "更新中..." else "更新",
+                            onClick = {
+                                if (!state.isUpdatingSources) {
+                                    onUpdateSourcesFromUrl()
+                                }
+                            },
+                            textColor = NeuColors.AccentBlue
+                        )
+                    }
+                }
+
                 // 单排可拖动排序源列表 (匹配专属播放器优先，未匹配按列表优先级依次查询)
                 Column(
                     modifier = Modifier.fillMaxWidth(),
@@ -253,7 +296,10 @@ fun LyricsSettingsPage(
                                                 text = sourceItem.name,
                                                 fontSize = 13.sp,
                                                 fontWeight = FontWeight.Bold,
-                                                color = if (sourceItem.enabled) NeuColors.TextPrimary else NeuColors.TextSecondary
+                                                color = if (sourceItem.enabled) NeuColors.TextPrimary else NeuColors.TextSecondary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false)
                                             )
                                             val isDefault = sourceItem.id.contains("gdstudio", true) || sourceItem.name.contains("GD Studio", true)
                                             if (isDefault) {
@@ -282,6 +328,25 @@ fun LyricsSettingsPage(
                                                         text = sourceItem.category,
                                                         fontSize = 9.sp,
                                                         color = NeuColors.TextSecondary
+                                                    )
+                                                }
+                                            }
+                                            if (sourceItem.version.isNotBlank()) {
+                                                val vText = if (sourceItem.version.startsWith("v", ignoreCase = true)) {
+                                                    sourceItem.version
+                                                } else {
+                                                    "v${sourceItem.version}"
+                                                }
+                                                Box(
+                                                    modifier = Modifier
+                                                        .background(Color(0xFFDBEAFE), RoundedCornerShape(4.dp))
+                                                        .padding(horizontal = 5.dp, vertical = 1.dp)
+                                                ) {
+                                                    Text(
+                                                        text = vText,
+                                                        fontSize = 9.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = NeuColors.AccentBlue
                                                     )
                                                 }
                                             }
@@ -393,6 +458,88 @@ fun LyricsSettingsPage(
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ====================================================================
+        // 外语歌词显示（二选一：原文 / 翻译，默认原文）
+        // ====================================================================
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .neuCard(cornerRadius = 16.dp)
+                .padding(horizontal = 16.dp, vertical = 14.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f).padding(end = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "外语歌词显示",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = NeuColors.TextPrimary
+                        )
+                        NeuInfoButton(
+                            info = AnnotationInfo(
+                                title = "外语歌词显示（原文 / 翻译）",
+                                content = "针对包含外语原文与中文翻译的双语歌词，固定仅展示所选轨道，避免单行交替跳变。若当前歌曲没有翻译，选择“翻译”时仍会自动保留原文显示。",
+                                recommend = "默认选择「原文」；切换后实时生效"
+                            ),
+                            onShowInfo = onShowInfo
+                        )
+                    }
+                    Text(
+                        text = "双语歌曲固定仅展示所选轨道，避免原文与翻译来回跳变；无翻译歌曲自动保留原文",
+                        fontSize = 11.sp,
+                        color = NeuColors.TextSecondary
+                    )
+                }
+
+                Row(
+                    modifier = Modifier
+                        .neuInset(cornerRadius = 12.dp)
+                        .padding(3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val options = listOf(false to "原文", true to "翻译")
+                    options.forEach { (isTranslationOption, label) ->
+                        val selected = state.preferTranslationLyrics == isTranslationOption
+                        Box(
+                            modifier = Modifier
+                                .then(
+                                    if (selected) {
+                                        Modifier.background(
+                                            brush = NeuColors.PrimaryBlueGradient,
+                                            shape = RoundedCornerShape(9.dp)
+                                        )
+                                    } else {
+                                        Modifier
+                                    }
+                                )
+                                .clickable { onPreferTranslationChange(isTranslationOption) }
+                                .padding(horizontal = 16.dp, vertical = 7.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = label,
+                                fontSize = 12.sp,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                color = if (selected) Color.White else NeuColors.TextSecondary
+                            )
                         }
                     }
                 }

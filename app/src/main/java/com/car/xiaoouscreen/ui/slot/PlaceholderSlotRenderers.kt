@@ -2,10 +2,12 @@ package com.car.xiaoouscreen.ui.slot
 
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.RectF
+import android.graphics.Shader
 import android.graphics.Typeface
 import androidx.annotation.ColorInt
 import androidx.core.graphics.ColorUtils
@@ -159,76 +161,129 @@ class AlbumCoverSlotRenderer : XiaoOuSlotRenderer {
 }
 
 /**
- * 正式版「12V 蓄电池信息」模块渲染器（接入实车 CAN / MCU 电压与 BCM IBS 健康度 SOH）
+ * 正式版「12V 蓄电池信息」模块渲染器（极简纯图标融合 · 100% 实车原值 · 零 GC）
  *
- * 视觉层级严格遵循用户要求 —— 「电压更大，健康度更小」：
- * - 第一层（视觉绝对主角）：88px 大号实时电压读数（如 14.2 V / 12.6 V），带大气通透阴影；
- * - 第二层（精致视觉条）：细长发光健康度/电压状态进度条；
- * - 第三层（更小辅助层级）：22px 蓄电池健康度（优先展示实车 IBS SOH 百分比与评级；无 IBS 时基于实时电压智能评估健康状态）+ 18px 补充状态说明。
- * - 与天气 HUD 保持一致的通透车规原生无框风格，在 A / C 区域均严格居中且避让底部档位 HUD。
+ * 设计规范：
+ * - 取消所有外部辅助文字，仅保留居中的汽车 12V 蓄电池双极柱矢量图标（212×126px，居中对齐 B 区大时钟垂直中心）；
+ * - 100% 使用实车真实数据（不做估算）：
+ *   * 能读取电压的车型（如 iDD 高配）：图标中心主显实时电压（如 `14.2 V`）；
+ *   * 不能读取电压的车型：图标中心主显实车电量百分比（如 `85 %`）；
+ * - 内部液位随电量/电压分级自底向上填充并动态变色（翠绿/电青/琥珀/警示红），未填充区域保持通透半透明玻璃质感；
+ * - 充电态（`v >= 13.4V`）在顶部正中亮起闪电标识。
  */
 class BatteryInfoSlotRenderer : XiaoOuSlotRenderer {
 
     override val type: XiaoOuSlotType = XiaoOuSlotType.BATTERY_INFO
 
-    private val colorGood = Color.parseColor("#4ADE80")     // 翠绿（良好 / 充电正常）
-    private val colorNormal = Color.parseColor("#38BDF8")   // 冰蓝（正常）
-    private val colorWarn = Color.parseColor("#FBBF24")     // 琥珀（偏低 / 偏高）
-    private val colorDanger = Color.parseColor("#F87171")   // 警示红（亏电 / 建议更换）
+    companion object {
+        private const val ICON_BODY_W = 212f
+        private const val ICON_BODY_H = 126f
+        private const val ICON_BODY_TOP = 132f  // 含顶部 13px 极柱整体跨越 Y=119..258，视觉居中并与大时钟上下齐平，远避让底部档位岛(Y=314)
+        private const val ICON_CORNER_R = 16f
+
+        private const val POST_W = 34f
+        private const val POST_H = 13f
+        private const val POST_OFFSET_X = 62f
+        private const val POST_CORNER_R = 6f
+
+        private const val INNER_INSET = 4.5f
+        private const val INNER_CORNER_R = 12f
+    }
+
+    private val colorGood = Color.parseColor("#4ADE80")     // 翠绿（电量充足 / 充电正常）
+    private val colorNormal = Color.parseColor("#67E8F9")   // 电青（电量正常）
+    private val colorWarn = Color.parseColor("#FBBF24")     // 琥珀（电量偏低）
+    private val colorDanger = Color.parseColor("#F87171")   // 警示红（亏电 / 需补电）
     private val colorMuted = Color.parseColor("#CBD5E1")    // 等待信号浅灰
 
-    private val voltageNumPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        textSize = 88f
+    private val mainNumPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textSize = 58f
         typeface = Typeface.create("sans-serif-light", Typeface.BOLD)
         textAlign = Paint.Align.LEFT
         color = Color.WHITE
     }
-    private val voltageUnitPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        textSize = 36f
-        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        textAlign = Paint.Align.LEFT
-        color = Color.parseColor("#E2E8F0")
-    }
-    private val healthPrefixPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        textSize = 22f
-        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        letterSpacing = 0.03f
-        textAlign = Paint.Align.LEFT
-        color = Color.parseColor("#E2E8F0")
-    }
-    private val healthValuePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        textSize = 23f
+    private val mainUnitPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textSize = 24f
         typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-        letterSpacing = 0.02f
         textAlign = Paint.Align.LEFT
-    }
-    private val subInfoPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        textSize = 18f
-        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        letterSpacing = 0.02f
-        textAlign = Paint.Align.CENTER
-        color = Color.parseColor("#CBD5E1")
+        color = Color.parseColor("#F1F5F9")
     }
 
-    private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val bodyHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 7.0f
+    }
+    private val bodyBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.parseColor("#0F172A")
+    }
+    private val bodyBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 3.0f
+    }
+    private val postBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.parseColor("#0F172A")
+    }
+    private val postBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 2.6f
+    }
+    private val levelFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val meniscusPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 2.6f
+    }
+    private val tickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.5f
+        strokeCap = Paint.Cap.ROUND
+        color = Color.WHITE
+    }
+    private val polarityPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 3.0f
+        strokeCap = Paint.Cap.ROUND
+        color = Color.parseColor("#F8FAFC")
+    }
+    private val sheenPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.5f
+        color = Color.WHITE
+    }
+    private val boltHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 3.2f
+        strokeJoin = Paint.Join.ROUND
+        color = Color.parseColor("#0F172A")
+    }
+    private val boltFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
         color = Color.WHITE
     }
-    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-    }
-    private val iconStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = 2.2f
-    }
-    private val iconFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-    }
 
-    private val trackRect = RectF()
-    private val fillRect = RectF()
     private val iconBodyRect = RectF()
-    private val iconCapRect = RectF()
+    private val innerClipRect = RectF()
+    private val levelFillRect = RectF()
+    private val leftPostRect = RectF()
+    private val rightPostRect = RectF()
+    private val innerClipPath = Path()
+    private val leftPostPath = Path()
+    private val rightPostPath = Path()
+    private val boltPath = Path()
+    private val topPostRadii = floatArrayOf(
+        POST_CORNER_R, POST_CORNER_R,
+        POST_CORNER_R, POST_CORNER_R,
+        0f, 0f,
+        0f, 0f
+    )
+
+    private var lastGeometryCenterX = Float.NaN
+    private var lastShaderColor = 0
+    private var lastShaderTop = Float.NaN
+    private var cachedLevelShader: LinearGradient? = null
 
     // 零 GC 字符串与宽度缓存
     private var lastVoltageV: Float? = Float.NaN
@@ -236,22 +291,15 @@ class BatteryInfoSlotRenderer : XiaoOuSlotRenderer {
     private var lastSocPercent: Int? = Int.MIN_VALUE
     private var lastLowWarning: Boolean = false
 
-    private var cachedVoltageStr = "--.-"
-    private var cachedVoltageNumW = 0f
-    private var cachedUnitW = 0f
-    private var cachedHealthPrefix = "健康度 · "
-    private var cachedHealthPrefixW = 0f
-    private var cachedHealthValueStr = "等待车辆信号"
-    private var cachedHealthValueW = 0f
+    private var cachedMainStr = "--"
+    private var cachedUnitStr = ""
+    private var cachedMainNumW = 0f
     @ColorInt private var cachedStatusColor: Int = colorMuted
-    private var cachedBarFraction: Float = 0f
-    private var cachedSubStr = "12V 蓄电池 · 实车总线监测"
+    private var cachedFillFraction: Float = 0f
+    private var cachedIsCharging: Boolean = false
 
     init {
-        cachedUnitW = voltageUnitPaint.measureText("V")
-        cachedHealthPrefixW = healthPrefixPaint.measureText(cachedHealthPrefix)
-        cachedVoltageNumW = voltageNumPaint.measureText(cachedVoltageStr)
-        cachedHealthValueW = healthValuePaint.measureText(cachedHealthValueStr)
+        cachedMainNumW = mainNumPaint.measureText(cachedMainStr)
     }
 
     private fun updateCacheIfNeeded(ctx: XiaoOuSlotRenderContext) {
@@ -268,79 +316,111 @@ class BatteryInfoSlotRenderer : XiaoOuSlotRenderer {
         lastSocPercent = soc
         lastLowWarning = low
 
-        // 1. 电压主显示文案
-        cachedVoltageStr = if (v != null) {
-            String.format(Locale.US, "%.1f", v)
-        } else {
-            "--.-"
-        }
-        cachedVoltageNumW = voltageNumPaint.measureText(cachedVoltageStr)
+        val validSoc = soc?.takeIf { it in 0..100 }
+        val isCharging = v != null && v >= 13.4f
+        cachedIsCharging = isCharging
 
-        // 2. 健康度/运行状态文案、颜色与进度条比例
-        if (soh != null && soh in 1..100) {
-            // 实车真正上报了 IBS SOH (健康度)
-            cachedHealthPrefix = "健康度 · "
-            val grade = when {
-                soh < 50 -> "建议更换"
-                soh < 70 -> "偏低"
-                soh < 85 -> "正常"
-                else -> "良好"
+        // 1. 主数值严格使用实车真实数据：能读到电压显示电压，读不到电压显示百分比
+        when {
+            v != null -> {
+                cachedMainStr = String.format(Locale.US, "%.1f", v)
+                cachedUnitStr = "V"
             }
-            cachedHealthValueStr = if (low) "${soh}% $grade (需补电)" else "${soh}% $grade"
-            cachedStatusColor = when {
-                soh < 50 -> colorDanger
-                low || soh < 70 -> colorWarn
-                soh < 85 -> colorNormal
-                else -> colorGood
+            validSoc != null -> {
+                cachedMainStr = validSoc.toString()
+                cachedUnitStr = "%"
             }
-            cachedBarFraction = (soh / 100f).coerceIn(0.06f, 1f)
-        } else if (v != null) {
-            // 实车无 IBS 传感器（欧尚 Z6 iDD 常态）：基于 12V 铅酸/AGM 蓄电池充放电物理规律智能评估
-            cachedHealthPrefix = "运行状态 · "
-            when {
-                v >= 13.4f -> {
-                    cachedHealthValueStr = "充电正常"
-                    cachedStatusColor = colorGood
-                }
-                v >= 12.5f -> {
-                    cachedHealthValueStr = "电量充足"
-                    cachedStatusColor = colorGood
-                }
-                v >= 12.1f -> {
-                    cachedHealthValueStr = "电量正常"
-                    cachedStatusColor = colorNormal
-                }
-                v >= 11.6f -> {
-                    cachedHealthValueStr = if (low) "电量偏低(告警)" else "电量偏低"
-                    cachedStatusColor = colorWarn
-                }
-                else -> {
-                    cachedHealthValueStr = "亏电需补电"
-                    cachedStatusColor = colorDanger
-                }
+            else -> {
+                cachedMainStr = "--"
+                cachedUnitStr = ""
             }
-            cachedBarFraction = ((v - 10.8f) / (14.4f - 10.8f)).coerceIn(0.08f, 1f)
-        } else {
-            cachedHealthPrefix = "健康度 · "
-            cachedHealthValueStr = "等待车辆信号"
-            cachedStatusColor = colorMuted
-            cachedBarFraction = 0f
         }
-        cachedHealthPrefixW = healthPrefixPaint.measureText(cachedHealthPrefix)
-        cachedHealthValueW = healthValuePaint.measureText(cachedHealthValueStr)
+        cachedMainNumW = mainNumPaint.measureText(cachedMainStr)
 
-        // 3. 底部补充状态行
-        cachedSubStr = when {
-            soc != null && soc in 1..100 -> {
-                val modeTag = if (v != null && v >= 13.4f) "DC-DC 供电中" else "剩余电量 ${soc}%"
-                "12V 蓄电池 · $modeTag"
-            }
-            v != null && v >= 13.4f -> "12V 蓄电池 · DC-DC 供电中"
-            v != null && v >= 12.1f -> "12V 蓄电池 · 驻车供电正常"
-            v != null && v >= 11.6f -> "12V 蓄电池 · 建议启动补电"
-            v != null -> "12V 蓄电池 · 亏电需补电"
-            else -> "12V 蓄电池 · 实车总线监测"
+        // 2. 内部液位高度与分级色彩
+        cachedFillFraction = when {
+            validSoc != null && validSoc == 0 -> 0f
+            validSoc != null -> (validSoc / 100f).coerceIn(0.10f, 1f)
+            v != null && isCharging -> 0.88f
+            v != null -> ((v - 11.4f) / (12.75f - 11.4f)).coerceIn(0.12f, 1f)
+            else -> 0f
         }
+
+        cachedStatusColor = when {
+            low || (v != null && v < 11.6f) || (v == null && validSoc != null && validSoc < 30) -> colorDanger
+            (v != null && v < 12.1f) || (v == null && validSoc != null && validSoc < 50) -> colorWarn
+            (v != null && v < 12.5f) || (v == null && validSoc != null && validSoc < 75) -> colorNormal
+            v != null || validSoc != null -> colorGood
+            else -> colorMuted
+        }
+    }
+
+    private fun ensureBatteryGeometry(cx: Float) {
+        if (lastGeometryCenterX == cx) return
+        lastGeometryCenterX = cx
+
+        val bodyLeft = cx - ICON_BODY_W * 0.5f
+        val bodyRight = bodyLeft + ICON_BODY_W
+        val bodyBottom = ICON_BODY_TOP + ICON_BODY_H
+        iconBodyRect.set(bodyLeft, ICON_BODY_TOP, bodyRight, bodyBottom)
+
+        innerClipRect.set(
+            bodyLeft + INNER_INSET,
+            ICON_BODY_TOP + INNER_INSET,
+            bodyRight - INNER_INSET,
+            bodyBottom - INNER_INSET
+        )
+        innerClipPath.reset()
+        innerClipPath.addRoundRect(innerClipRect, INNER_CORNER_R, INNER_CORNER_R, Path.Direction.CW)
+
+        val postTop = ICON_BODY_TOP - POST_H
+        leftPostRect.set(
+            cx - POST_OFFSET_X - POST_W * 0.5f,
+            postTop,
+            cx - POST_OFFSET_X + POST_W * 0.5f,
+            ICON_BODY_TOP + 1f
+        )
+        rightPostRect.set(
+            cx + POST_OFFSET_X - POST_W * 0.5f,
+            postTop,
+            cx + POST_OFFSET_X + POST_W * 0.5f,
+            ICON_BODY_TOP + 1f
+        )
+        leftPostPath.reset()
+        leftPostPath.addRoundRect(leftPostRect, topPostRadii, Path.Direction.CW)
+        rightPostPath.reset()
+        rightPostPath.addRoundRect(rightPostRect, topPostRadii, Path.Direction.CW)
+
+        // 顶部居中充电闪电（高 28px，宽 16px）
+        val boltCy = ICON_BODY_TOP + 25f
+        boltPath.reset()
+        boltPath.moveTo(cx + 3.0f, boltCy - 14f)
+        boltPath.lineTo(cx - 8.0f, boltCy + 1.5f)
+        boltPath.lineTo(cx - 0.8f, boltCy + 1.5f)
+        boltPath.lineTo(cx - 3.0f, boltCy + 14f)
+        boltPath.lineTo(cx + 8.0f, boltCy - 1.5f)
+        boltPath.lineTo(cx + 0.8f, boltCy - 1.5f)
+        boltPath.close()
+
+        lastShaderTop = Float.NaN
+    }
+
+    private fun ensureLevelShader(fillTop: Float, fillBottom: Float, @ColorInt color: Int): LinearGradient {
+        val existing = cachedLevelShader
+        if (existing != null && lastShaderColor == color && lastShaderTop == fillTop) {
+            return existing
+        }
+        lastShaderColor = color
+        lastShaderTop = fillTop
+        return LinearGradient(
+            0f,
+            fillTop,
+            0f,
+            fillBottom,
+            ColorUtils.setAlphaComponent(color, 185),
+            ColorUtils.setAlphaComponent(color, 95),
+            Shader.TileMode.CLAMP
+        ).also { cachedLevelShader = it }
     }
 
     override fun draw(
@@ -355,87 +435,120 @@ class BatteryInfoSlotRenderer : XiaoOuSlotRenderer {
         updateCacheIfNeeded(ctx)
 
         val cx = region.centerX
+        ensureBatteryGeometry(cx)
+
+        val borderColor = ColorUtils.blendARGB(cachedStatusColor, Color.WHITE, 0.32f)
 
         // ============================================================
-        // 1. 巨幅实时电压读数 (88px 主数字 + 36px V 单位 —— 电压更大！)
+        // 1. 顶部左右电极柱 (- / +)
         // ============================================================
-        val unitGap = 8f
-        val totalVoltageW = cachedVoltageNumW + unitGap + cachedUnitW
-        val voltageStartX = cx - totalVoltageW * 0.5f
-        val voltageBaselineY = 174f
+        postBgPaint.alpha = (88 * a).toInt()
+        postBorderPaint.color = borderColor
+        postBorderPaint.alpha = (230 * a).toInt()
+        canvas.drawPath(leftPostPath, postBgPaint)
+        canvas.drawPath(leftPostPath, postBorderPaint)
+        canvas.drawPath(rightPostPath, postBgPaint)
+        canvas.drawPath(rightPostPath, postBorderPaint)
 
-        com.car.xiaoouscreen.ui.CanvasRenderUtils.drawTextWithSoftShadow(
-            canvas, cachedVoltageStr, voltageStartX, voltageBaselineY,
-            voltageNumPaint, (255 * a).toInt(), 0f, 3f, 180
+        // ============================================================
+        // 2. 蓄电池外层光晕与通透半透明玻璃壳体 (Y = 132..258)
+        // ============================================================
+        bodyHaloPaint.color = cachedStatusColor
+        bodyHaloPaint.alpha = (42 * a).toInt()
+        canvas.drawRoundRect(iconBodyRect, ICON_CORNER_R, ICON_CORNER_R, bodyHaloPaint)
+
+        // 无电量区域采用通透半透明玻璃底衬（alpha=64），让背景天色自然透出
+        bodyBgPaint.alpha = (64 * a).toInt()
+        canvas.drawRoundRect(iconBodyRect, ICON_CORNER_R, ICON_CORNER_R, bodyBgPaint)
+
+        // ============================================================
+        // 3. 蓄电池内部：自底向上的渐变电量液位 + 刻度线 + 液面高光
+        // ============================================================
+        canvas.save()
+        canvas.clipPath(innerClipPath)
+
+        val innerH = innerClipRect.height()
+        if (cachedFillFraction > 0.005f) {
+            val fillH = innerH * cachedFillFraction
+            val fillTop = innerClipRect.bottom - fillH
+            val fillBottom = innerClipRect.bottom
+            levelFillRect.set(innerClipRect.left, fillTop, innerClipRect.right, fillBottom)
+
+            levelFillPaint.shader = ensureLevelShader(fillTop, fillBottom, cachedStatusColor)
+            levelFillPaint.alpha = (255 * a).toInt()
+            canvas.drawRect(levelFillRect, levelFillPaint)
+
+            if (cachedFillFraction < 0.985f) {
+                meniscusPaint.color = ColorUtils.blendARGB(cachedStatusColor, Color.WHITE, 0.48f)
+                meniscusPaint.alpha = (235 * a).toInt()
+                canvas.drawLine(innerClipRect.left, fillTop, innerClipRect.right, fillTop, meniscusPaint)
+            }
+        }
+
+        // 左右内缘 5 档分级微刻度（20% / 40% / 60% / 80%）
+        tickPaint.alpha = (64 * a).toInt()
+        for (step in 1..4) {
+            val ty = innerClipRect.bottom - innerH * (step * 0.2f)
+            canvas.drawLine(innerClipRect.left + 4f, ty, innerClipRect.left + 13f, ty, tickPaint)
+            canvas.drawLine(innerClipRect.right - 13f, ty, innerClipRect.right - 4f, ty, tickPaint)
+        }
+
+        // 顶部微弱玻璃高光内描边
+        sheenPaint.alpha = (48 * a).toInt()
+        canvas.drawLine(
+            innerClipRect.left + 12f,
+            innerClipRect.top + 1.5f,
+            innerClipRect.right - 12f,
+            innerClipRect.top + 1.5f,
+            sheenPaint
         )
 
-        com.car.xiaoouscreen.ui.CanvasRenderUtils.drawTextWithSoftShadow(
-            canvas, "V", voltageStartX + cachedVoltageNumW + unitGap, voltageBaselineY - 2f,
-            voltageUnitPaint, (225 * a).toInt(), 0f, 2f, 165
-        )
+        canvas.restore()
+
+        // 外框主描边
+        bodyBorderPaint.color = borderColor
+        bodyBorderPaint.alpha = (240 * a).toInt()
+        canvas.drawRoundRect(iconBodyRect, ICON_CORNER_R, ICON_CORNER_R, bodyBorderPaint)
 
         // ============================================================
-        // 2. 细长发光健康度进度轨 (Y = 198..204)
+        // 4. 电池内肩部正负极符号 (- / +) 与充电闪电
         // ============================================================
-        val barW = 216f
-        val barH = 6f
-        val barLeft = cx - barW * 0.5f
-        val barTop = 198f
-        trackRect.set(barLeft, barTop, barLeft + barW, barTop + barH)
-        trackPaint.color = Color.parseColor("#0F172A")
-        trackPaint.alpha = (72 * a).toInt()
-        canvas.drawRoundRect(trackRect, 3f, 3f, trackPaint)
+        val symCy = ICON_BODY_TOP + 25f
+        val symHalf = 8f
+        polarityPaint.alpha = (235 * a).toInt()
+        // 左侧 "-"
+        val minusCx = cx - POST_OFFSET_X
+        canvas.drawLine(minusCx - symHalf, symCy, minusCx + symHalf, symCy, polarityPaint)
+        // 右侧 "+"
+        val plusCx = cx + POST_OFFSET_X
+        canvas.drawLine(plusCx - symHalf, symCy, plusCx + symHalf, symCy, polarityPaint)
+        canvas.drawLine(plusCx, symCy - symHalf, plusCx, symCy + symHalf, polarityPaint)
 
-        if (cachedBarFraction > 0.01f) {
-            val fillW = (barW * cachedBarFraction).coerceAtLeast(10f)
-            fillRect.set(barLeft, barTop, barLeft + fillW, barTop + barH)
-            fillPaint.color = cachedStatusColor
-            fillPaint.alpha = (245 * a).toInt()
-            canvas.drawRoundRect(fillRect, 3f, 3f, fillPaint)
+        // 充电中叠加顶部正中闪电
+        if (cachedIsCharging) {
+            boltHaloPaint.alpha = (180 * a).toInt()
+            canvas.drawPath(boltPath, boltHaloPaint)
+            boltFillPaint.alpha = (248 * a).toInt()
+            canvas.drawPath(boltPath, boltFillPaint)
         }
 
         // ============================================================
-        // 3. 蓄电池健康度小字行 (22px/23px —— 健康度更小！)
+        // 5. 蓄电池中心主文字：数字严格居中于图标，单位 (V / %) 紧贴右侧
         // ============================================================
-        val iconW = 24f
-        val iconH = 14f
-        val iconGap = 10f
-        val totalHealthW = iconW + iconGap + cachedHealthPrefixW + cachedHealthValueW
-        val healthStartX = cx - totalHealthW * 0.5f
-        val healthBaselineY = 244f
+        val unitGap = 4f
+        val mainNumStartX = cx - cachedMainNumW * 0.5f
+        val mainBaselineY = ICON_BODY_TOP + 98f
 
-        // 精致小蓄电池矢量图标（与文字垂直居中对齐）
-        val iconTop = healthBaselineY - 15f
-        iconBodyRect.set(healthStartX, iconTop, healthStartX + iconW, iconTop + iconH)
-        iconStrokePaint.color = cachedStatusColor
-        iconStrokePaint.alpha = (240 * a).toInt()
-        canvas.drawRoundRect(iconBodyRect, 3f, 3f, iconStrokePaint)
-
-        iconFillPaint.color = cachedStatusColor
-        iconFillPaint.alpha = (235 * a).toInt()
-        iconCapRect.set(healthStartX + 4f, iconTop - 3.5f, healthStartX + 8.5f, iconTop - 1f)
-        canvas.drawRect(iconCapRect, iconFillPaint)
-        iconCapRect.set(healthStartX + iconW - 8.5f, iconTop - 3.5f, healthStartX + iconW - 4f, iconTop - 1f)
-        canvas.drawRect(iconCapRect, iconFillPaint)
-
-        val textStartX = healthStartX + iconW + iconGap
         com.car.xiaoouscreen.ui.CanvasRenderUtils.drawTextWithSoftShadow(
-            canvas, cachedHealthPrefix, textStartX, healthBaselineY,
-            healthPrefixPaint, (240 * a).toInt(), 0f, 2f, 210
+            canvas, cachedMainStr, mainNumStartX, mainBaselineY,
+            mainNumPaint, (255 * a).toInt(), 0f, 3.5f, 215
         )
 
-        healthValuePaint.color = cachedStatusColor
-        com.car.xiaoouscreen.ui.CanvasRenderUtils.drawTextWithSoftShadow(
-            canvas, cachedHealthValueStr, textStartX + cachedHealthPrefixW, healthBaselineY,
-            healthValuePaint, (255 * a).toInt(), 0f, 2f, 215, Color.BLACK
-        )
-
-        // ============================================================
-        // 4. 底部柔和补充信息 (18px)
-        // ============================================================
-        com.car.xiaoouscreen.ui.CanvasRenderUtils.drawTextWithSoftShadow(
-            canvas, cachedSubStr, cx, 278f,
-            subInfoPaint, (225 * a).toInt(), 0f, 2f, 210
-        )
+        if (cachedUnitStr.isNotEmpty()) {
+            com.car.xiaoouscreen.ui.CanvasRenderUtils.drawTextWithSoftShadow(
+                canvas, cachedUnitStr, mainNumStartX + cachedMainNumW + unitGap, mainBaselineY - 2f,
+                mainUnitPaint, (240 * a).toInt(), 0f, 2.5f, 195
+            )
+        }
     }
 }

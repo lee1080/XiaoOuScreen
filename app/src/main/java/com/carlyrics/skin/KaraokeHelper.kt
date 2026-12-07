@@ -82,14 +82,14 @@ object KaraokeHelper {
         activeShadowRadius = 0f
     )
 
-    // 极简霓虹皮肤样式 (MINIMAL_NEON)
+    // 极简霓虹皮肤样式 (MINIMAL_NEON —— 关闭 60FPS GPU BlurMaskFilter，消除 RenderTarget 与 Skia 纹理池震荡)
     val MINIMAL_NEON_STYLE = KaraokeStyle(
         sungColor = Color.parseColor("#00FFCC"),        // 电光青绿
         activeColor = Color.parseColor("#80FFFF"),      // 闪耀青白
         upcomingColor = Color.parseColor("#3300FFCC"),  // 低透明暗青
         activeScale = 1.0f,
-        activeShadowColor = Color.parseColor("#8000FFCC"),
-        activeShadowRadius = 15f
+        activeShadowColor = 0,
+        activeShadowRadius = 0f
     )
 
     // 动感声浪皮肤样式 (VIBRANT_WAVE)
@@ -98,8 +98,8 @@ object KaraokeHelper {
         activeColor = Color.parseColor("#FFFF00"),      // 动感亮黄
         upcomingColor = Color.parseColor("#55FFFFFF"),  // 半透明白
         activeScale = 1.0f,
-        activeShadowColor = Color.parseColor("#8000E5FF"),
-        activeShadowRadius = 10f
+        activeShadowColor = 0,
+        activeShadowRadius = 0f
     )
 
     // 复古黑胶唱片皮肤样式 (VINYL_PLAYER)
@@ -108,8 +108,8 @@ object KaraokeHelper {
         activeColor = Color.parseColor("#FFE082"),      // 明亮纯金
         upcomingColor = Color.parseColor("#55FFFFFF"),  // 半透明暖白
         activeScale = 1.0f,
-        activeShadowColor = Color.parseColor("#80FFB74D"),
-        activeShadowRadius = 8f
+        activeShadowColor = 0,
+        activeShadowRadius = 0f
     )
 
     // 沉浸多级渐隐皮肤样式 (IMMERSIVE)
@@ -118,8 +118,8 @@ object KaraokeHelper {
         activeColor = Color.parseColor("#FF9EAF"),      // 柔亮珊瑚红
         upcomingColor = Color.parseColor("#55FFFFFF"),  // 半透明白
         activeScale = 1.0f,
-        activeShadowColor = Color.parseColor("#80FF799D"),
-        activeShadowRadius = 8f
+        activeShadowColor = 0,
+        activeShadowRadius = 0f
     )
 
     /**

@@ -1,5 +1,7 @@
 package com.car.xiaoouscreen.ui.slot
 
+import com.car.xiaoouscreen.car.VehicleModelType
+
 /**
  * 小欧屏 A / C 可替换区域模块枚举（可扩展插件化注册表入口）
  *
@@ -18,7 +20,7 @@ enum class XiaoOuSlotType(
     WEATHER(
         id = "weather",
         title = "天气信息",
-        subtitle = "实时温度 · 气象 · 日期",
+        subtitle = "车外气象 · 座舱温度 · 日期",
         isImplemented = true
     ),
     ALBUM_COVER(
@@ -30,7 +32,7 @@ enum class XiaoOuSlotType(
     BATTERY_INFO(
         id = "battery_info",
         title = "蓄电池信息",
-        subtitle = "12V 实时电压 · 健康度",
+        subtitle = "12V 实时电压 · 电量百分比",
         isImplemented = true
     ),
     G_FORCE(
@@ -51,6 +53,30 @@ enum class XiaoOuSlotType(
         subtitle = "发动机 · 电机智能自适应",
         isImplemented = true
     ),
+    SPEED(
+        id = "speed",
+        title = "实时车速",
+        subtitle = "瞬时速度 · 变速箱在档",
+        isImplemented = true
+    ),
+    TIRE_PRESSURE(
+        id = "tire_pressure",
+        title = "胎压监测",
+        subtitle = "四轮实时胎压 · 30秒轮显胎温",
+        isImplemented = true
+    ),
+    CUTE_PET(
+        id = "cute_pet",
+        title = "萌宠陪伴",
+        subtitle = "PAG 动态萌宠 · 灵动陪伴",
+        isImplemented = true
+    ),
+    CABIN_TEMP(
+        id = "cabin_temp",
+        title = "座舱温度",
+        subtitle = "已并入天气信息双温对比",
+        isImplemented = false
+    ),
     NONE(
         id = "none",
         title = "空白留白",
@@ -58,12 +84,46 @@ enum class XiaoOuSlotType(
         isImplemented = true
     );
 
+    fun isSupportedFor(modelType: VehicleModelType): Boolean {
+        return when (this) {
+            CABIN_TEMP -> false
+            MOTOR_POWER -> modelType != VehicleModelType.ICE
+            else -> true
+        }
+    }
+
+    fun displaySubtitleFor(modelType: VehicleModelType): String {
+        return when (this) {
+            RPM -> when (modelType) {
+                VehicleModelType.ICE -> "发动机实时转速 · 0~7k RPM"
+                VehicleModelType.IDD_PHEV -> "纯电电机 · 混动双驱自适应"
+                VehicleModelType.UNKNOWN -> subtitle
+            }
+            else -> subtitle
+        }
+    }
+
     companion object {
-        val selectableModules: List<XiaoOuSlotType> = values().toList()
+        val selectableModules: List<XiaoOuSlotType> = values().filter { it != CABIN_TEMP }
+
+        fun selectableModulesFor(modelType: VehicleModelType): List<XiaoOuSlotType> {
+            return values().filter { it.isSupportedFor(modelType) }
+        }
+
+        fun fallbackIfUnsupported(
+            slot: XiaoOuSlotType,
+            modelType: VehicleModelType,
+            otherSlot: XiaoOuSlotType? = null
+        ): XiaoOuSlotType {
+            if (slot == CABIN_TEMP) return WEATHER
+            if (slot.isSupportedFor(modelType)) return slot
+            return if (otherSlot != RPM) RPM else WEATHER
+        }
 
         fun fromId(id: String?, default: XiaoOuSlotType): XiaoOuSlotType {
             if (id.isNullOrBlank()) return default
-            return values().firstOrNull { it.id.equals(id, ignoreCase = true) } ?: default
+            val matched = values().firstOrNull { it.id.equals(id, ignoreCase = true) } ?: return default
+            return if (matched == CABIN_TEMP) WEATHER else matched
         }
     }
 }

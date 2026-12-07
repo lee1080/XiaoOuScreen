@@ -11,6 +11,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.io.FileOutputStream
 import java.text.SimpleDateFormat
@@ -231,7 +232,16 @@ object AppLogger {
             var lastFlushTime = System.currentTimeMillis()
 
             while (isActive) {
-                val entry = logChannel.tryReceive().getOrNull()
+                // 队列为空时完全挂起等待，绝不 120ms 定时唤醒空转；若缓冲区尚有待刷盘数据，则最多等待一个刷新周期后批量落盘
+                val entry = if (buffer.isEmpty()) {
+                    logChannel.receiveCatching().getOrNull() ?: break
+                } else {
+                    val remainingWait = (BATCH_FLUSH_INTERVAL_MS - (System.currentTimeMillis() - lastFlushTime))
+                        .coerceAtLeast(16L)
+                    withTimeoutOrNull(remainingWait) {
+                        logChannel.receiveCatching().getOrNull()
+                    }
+                }
                 if (entry != null) {
                     dateObj.time = entry.timestamp
                     val timeStr = dateFormat.format(dateObj)
@@ -239,23 +249,28 @@ object AppLogger {
                         .append(entry.level).append('/')
                         .append(entry.tag).append(": ")
                         .append(entry.message).append('\n')
+                    // 连续排干当前已就绪队列，减少单条刷盘次数
+                    while (buffer.length < 4096) {
+                        val next = logChannel.tryReceive().getOrNull() ?: break
+                        dateObj.time = next.timestamp
+                        buffer.append(dateFormat.format(dateObj)).append(' ')
+                            .append(next.level).append('/')
+                            .append(next.tag).append(": ")
+                            .append(next.message).append('\n')
+                    }
                 }
 
                 val now = System.currentTimeMillis()
                 val shouldFlush = buffer.isNotEmpty() && (
                     buffer.length >= 4096 ||
                     (now - lastFlushTime >= BATCH_FLUSH_INTERVAL_MS) ||
-                    (entry == null && buffer.length > 512)
+                    entry == null
                 )
 
                 if (shouldFlush) {
                     writeBatchToFile(buffer.toString())
                     buffer.setLength(0)
                     lastFlushTime = now
-                }
-
-                if (entry == null) {
-                    delay(120L) // 队列空闲时平缓挂起
                 }
             }
         }

@@ -464,10 +464,15 @@ class CarCallManager private constructor(private val context: Context) {
             mainHandler.removeCallbacks(terminateDismissRunnable)
         }
 
-        val duration = if (state == CallState.ACTIVE) {
-            ((SystemClock.elapsedRealtime() - activeCallStartElapsedMs) / 1000L).coerceAtLeast(0L)
-        } else {
-            0L
+        val duration = when {
+            state == CallState.ACTIVE -> {
+                ((SystemClock.elapsedRealtime() - activeCallStartElapsedMs) / 1000L).coerceAtLeast(0L)
+            }
+            state == CallState.TERMINATED && previousState == CallState.ACTIVE && activeCallStartElapsedMs > 0L -> {
+                ((SystemClock.elapsedRealtime() - activeCallStartElapsedMs) / 1000L).coerceAtLeast(0L)
+            }
+            state == CallState.TERMINATED -> currentCallInfo.durationSeconds
+            else -> 0L
         }
 
         currentCallInfo = CallInfo(

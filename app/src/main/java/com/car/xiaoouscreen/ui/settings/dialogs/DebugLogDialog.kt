@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.SaveAlt
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -67,7 +68,13 @@ fun DebugLogDialog(
 ) {
     val context = LocalContext.current
     var logContent by remember {
-        mutableStateOf(AppLogger.readAppLog().ifBlank { "(当前暂无调试日志记录，开启调试开关后系统将自动收集)" })
+        mutableStateOf("(正在加载调试日志...)")
+    }
+    LaunchedEffect(Unit) {
+        val loaded = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            AppLogger.readAppLog()
+        }
+        logContent = loaded.ifBlank { "(当前暂无调试日志记录，开启调试开关后系统将自动收集)" }
     }
 
     // Android SAF 原生文件管理器导出选择器

@@ -1,7 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <!-- 官方气象 API 强制要求 HTTPS 加密通信，防止密钥与位置泄露 -->
+    <!-- 官方气象与小欧屏官网 API 强制要求 HTTPS 加密通信，防止密钥与位置泄露 -->
     <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="true">404060.xyz</domain>
         <domain includeSubdomains="true">open-meteo.com</domain>
         <domain includeSubdomains="true">qweather.com</domain>
         <domain includeSubdomains="true">qweatherapi.com</domain>

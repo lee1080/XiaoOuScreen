@@ -52,6 +52,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -638,6 +639,89 @@ fun NeuToast(
                     fontWeight = FontWeight.SemiBold,
                     color = NeuColors.TextPrimary
                 )
+            }
+        }
+    }
+}
+
+/**
+ * 统一尺寸、统一文字排版的标准车规级双列开关卡片 (116dp，支持拓展右下角动作按钮)
+ */
+@Composable
+fun NeuUniformSwitchCard(
+    title: String,
+    desc: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    info: AnnotationInfo,
+    onShowInfo: (AnnotationInfo) -> Unit,
+    modifier: Modifier = Modifier,
+    actionButton: (@Composable () -> Unit)? = null
+) {
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(116.dp)
+            .neuCard(cornerRadius = 16.dp)
+            .padding(16.dp)
+    ) {
+        Column(
+            modifier = Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.SpaceBetween
+        ) {
+            // 顶部：标题 + ? 按钮 + NeuSwitch
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = title,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = NeuColors.TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    NeuInfoButton(
+                        info = info,
+                        onShowInfo = onShowInfo
+                    )
+                }
+
+                NeuSwitch(
+                    checked = checked,
+                    onCheckedChange = onCheckedChange
+                )
+            }
+
+            // 底部：说明文本 + 动作按钮 (若有)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = desc,
+                    fontSize = 11.sp,
+                    color = NeuColors.TextSecondary,
+                    lineHeight = 15.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = if (actionButton != null) 8.dp else 0.dp)
+                )
+
+                actionButton?.invoke()
             }
         }
     }

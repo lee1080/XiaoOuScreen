@@ -1,15 +1,5 @@
 package com.car.xiaoouscreen.ui.settings
 
-import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -39,7 +29,9 @@ import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PermDeviceInformation
+import androidx.compose.material.icons.filled.Pets
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -48,8 +40,11 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -71,8 +66,10 @@ import com.car.xiaoouscreen.ui.settings.dialogs.SourceManagerDialog
 import com.car.xiaoouscreen.ui.settings.dialogs.UpdateDialog
 import com.car.xiaoouscreen.ui.settings.model.MenuItemId
 import com.car.xiaoouscreen.ui.settings.model.SettingsState
+import com.car.xiaoouscreen.ui.settings.pages.CutePetPage
 import com.car.xiaoouscreen.ui.settings.pages.FullscreenLyricsPage
 import com.car.xiaoouscreen.ui.settings.pages.LyricsSettingsPage
+import com.car.xiaoouscreen.ui.settings.pages.QuickControlPage
 import com.car.xiaoouscreen.ui.settings.pages.ServicePage
 import com.car.xiaoouscreen.ui.settings.pages.SmartScenePage
 import com.car.xiaoouscreen.ui.settings.pages.WeatherPage
@@ -134,6 +131,7 @@ fun SettingsScreen(
                     isQWeather = state.weather.enableQWeather,
                     qWeatherKey = state.weather.apiKey,
                     isProjecting = state.xiaoou.isProjecting,
+                    vehicleModelType = state.xiaoou.vehicleModelType,
                     currentMusicTitle = state.currentMusicTitle
                 )
 
@@ -192,8 +190,11 @@ fun SettingsScreen(
 
             if (state.showImportDialog) {
                 ImportSourceDialog(
+                    initialSourceUrl = state.lyrics.savedSourceUrl,
                     onDismiss = { viewModel.showImportDialog(false) },
-                    onSourcesImported = { viewModel.onSourcesImported(it) },
+                    onSourcesImported = { imported, sourceUrl ->
+                        viewModel.onSourcesImported(imported, sourceUrl)
+                    },
                     onShowToast = { viewModel.showToast(it) }
                 )
             }
@@ -237,6 +238,7 @@ private fun StatusBar(
     isQWeather: Boolean,
     qWeatherKey: String,
     isProjecting: Boolean,
+    vehicleModelType: com.car.xiaoouscreen.car.VehicleModelType,
     currentMusicTitle: String?,
     modifier: Modifier = Modifier
 ) {
@@ -309,6 +311,30 @@ private fun StatusBar(
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = if (isQWeatherValid) NeuColors.AccentGreen else NeuColors.TextSecondary,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+
+            // 识别车型徽章：纯油车 / iDD 混动 / 识别中
+            val (modelBadgeText, modelBg, modelFg) = when (vehicleModelType) {
+                com.car.xiaoouscreen.car.VehicleModelType.ICE ->
+                    Triple("车型: 纯油车", Color(0xFFFEF3C7), Color(0xFFB45309))
+                com.car.xiaoouscreen.car.VehicleModelType.IDD_PHEV ->
+                    Triple("车型: iDD 混动", Color(0xFFE0F2FE), Color(0xFF0369A1))
+                com.car.xiaoouscreen.car.VehicleModelType.UNKNOWN ->
+                    Triple("车型: 识别中", Color(0xFFF1F5F9), NeuColors.TextSecondary)
+            }
+            Box(
+                modifier = Modifier
+                    .background(color = modelBg, shape = RoundedCornerShape(6.dp))
+                    .padding(horizontal = 8.dp, vertical = 2.dp)
+            ) {
+                Text(
+                    text = modelBadgeText,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = modelFg,
                     maxLines = 1,
                     softWrap = false
                 )
@@ -540,10 +566,12 @@ private fun SidebarMenuItem(
     val icon = when (item) {
         MenuItemId.WELCOME -> Icons.Default.Home
         MenuItemId.XIAOOU_SCREEN -> Icons.Default.PermDeviceInformation
+        MenuItemId.CUTE_PET -> Icons.Default.Pets
         MenuItemId.WEATHER_SERVICE -> Icons.Default.CloudQueue
         MenuItemId.LYRICS_SETTINGS -> Icons.AutoMirrored.Filled.QueueMusic
         MenuItemId.FULLSCREEN_LYRICS -> Icons.Default.MusicNote
         MenuItemId.SMART_SCENE -> Icons.Default.AutoAwesome
+        MenuItemId.QUICK_CONTROL -> Icons.Default.Tune
         MenuItemId.SERVICE_SETTINGS -> Icons.Default.Settings
     }
 
@@ -687,13 +715,16 @@ private fun DetailPanel(
                 }
             }
 
-            // 针对每个菜单页保持独立的滚动位置，避免切页时跳回顶部
+            // 针对每个菜单页保持独立的滚动位置与子 Tab 状态；切换离开即释放页面 Composition，停止不可见页的动效开销
             val scrollStates = remember { MenuItemId.values().associateWith { androidx.compose.foundation.ScrollState(0) } }
-            val currentScrollState = scrollStates[selectedCategory] ?: rememberScrollState()
+            var cutePetTab by rememberSaveable { mutableIntStateOf(0) }
 
             LaunchedEffect(selectedCategory) {
                 if (selectedCategory == MenuItemId.SERVICE_SETTINGS) {
                     viewModel.refreshCacheSize()
+                    if (state.service.remoteServerRunning) {
+                        viewModel.refreshRemoteServerAddress(silent = true)
+                    }
                 }
             }
 
@@ -705,94 +736,119 @@ private fun DetailPanel(
                     .fillMaxWidth()
                     .weight(1f)
             ) {
-                // 滚动内容视图
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .verticalScroll(currentScrollState)
-                ) {
-                    AnimatedContent(
-                        targetState = selectedCategory,
-                        transitionSpec = {
-                            fadeIn(animationSpec = tween(180)) togetherWith fadeOut(animationSpec = tween(180))
-                        },
-                        label = "pageTransition"
-                    ) { category ->
-                        when (category) {
-                            MenuItemId.WELCOME -> WelcomePage(
-                                state = state.welcome,
-                                onGrantAllPermissions = { viewModel.checkAndRequestNextPermission() },
-                                onTogglePermission = { viewModel.openPermissionSetting(it) },
-                                onShowInfo = { viewModel.showAnnotation(it) }
-                            )
-                            MenuItemId.XIAOOU_SCREEN -> XiaoOuPage(
-                                state = state.xiaoou,
-                                onToggleProjection = { viewModel.toggleProjection(it) },
-                                onToggleShowAvatar = { viewModel.toggleShowAvatar(it) },
-                                onToggleLiquidGlass = { viewModel.toggleLiquidGlassClock(it) },
-                                onToggleMiniGear = { viewModel.toggleMiniGearFloat(it) },
-                                onSelectMiniGearPosition = { viewModel.setMiniGearPosition(it) },
-                                onToggleMiniGearRealtimeColorCalc = { viewModel.toggleMiniGearRealtimeColorCalc(it) },
-                                onCommitSlotA = { viewModel.updateSlotA(it) },
-                                onCommitSlotC = { viewModel.updateSlotC(it) },
-                                onShowInfo = { viewModel.showAnnotation(it) }
-                            )
-                            MenuItemId.WEATHER_SERVICE -> WeatherPage(
-                                state = state.weather,
-                                onToggleUseCarOutsideTemp = { viewModel.toggleUseCarOutsideTemp(it) },
-                                onToggleEnableQWeather = { viewModel.toggleEnableQWeather(it) },
-                                onSaveHost = { viewModel.saveQWeatherHost(it) },
-                                onSaveKey = { viewModel.saveQWeatherKey(it) },
-                                onSilentPersistDraft = { host, key -> viewModel.persistQWeatherDraftSilently(host, key) },
-                                onTestConnection = { viewModel.testQWeatherConnection() },
-                                onClearCredentials = { viewModel.clearQWeatherCredentials() },
-                                onRefreshWeather = { viewModel.refreshWeatherNow() },
-                                onShowInfo = { viewModel.showAnnotation(it) }
-                            )
-                            MenuItemId.LYRICS_SETTINGS -> LyricsSettingsPage(
-                                state = state.lyrics,
-                                sources = state.sources,
-                                onToggleSourceEnabled = { viewModel.toggleSourceEnabled(it) },
-                                onReorderSources = { viewModel.reorderSources(it) },
-                                onOpenSourceManagerDialog = { viewModel.showSourceManagerDialog(true) },
-                                onToggleShowDefaultClockWhenNoLyrics = { viewModel.toggleShowDefaultClockWhenNoLyrics(it) },
-                                onTimeOffsetChange = { viewModel.setTimeOffset(it) },
-                                onSaveCustomLyricUrl = { viewModel.saveCustomLyricUrl(it) },
-                                onSaveCustomCoverUrl = { viewModel.saveCustomCoverUrl(it) },
-                                onSaveCustomApiKey = { viewModel.saveCustomApiKey(it) },
-                                onShowInfo = { viewModel.showAnnotation(it) }
-                            )
-                            MenuItemId.FULLSCREEN_LYRICS -> FullscreenLyricsPage(
-                                state = state.lyrics,
-                                onToggleMasterEnabled = { viewModel.toggleMasterLyrics(it) },
-                                onSkinThemeChange = { viewModel.setSkinTheme(it) },
-                                onSplitRatioChange = { viewModel.setSplitRatio(it) },
-                                onCoverScaleChange = { viewModel.setCoverScale(it) },
-                                onTitleFontSizeChange = { viewModel.setTitleFontSize(it) },
-                                onLyricFontSizeChange = { viewModel.setLyricFontSize(it) },
-                                onResetSlidersToCenter = { viewModel.resetSlidersToCenter() },
-                                onShowInfo = { viewModel.showAnnotation(it) }
-                            )
-                            MenuItemId.SMART_SCENE -> SmartScenePage(
-                                state = state.smartScene,
-                                onToggleAmbientSync = { viewModel.toggleAmbientSync(it) },
-                                onSelectColorMode = { viewModel.selectAmbientColorMode(it) },
-                                onToggleFollowCarBrightness = { viewModel.setAmbientFollowCarBrightness(it) },
-                                onCustomBrightnessChange = { viewModel.setAmbientCustomBrightness(it) },
-                                onToggleTurnSignalSync = { viewModel.toggleTurnSignalSync(it) },
-                                onToggleLaneChangeAssist = { viewModel.toggleLaneChangeAssist(it) },
-                                onShowInfo = { viewModel.showAnnotation(it) }
-                            )
-                            MenuItemId.SERVICE_SETTINGS -> ServicePage(
-                                state = state.service,
-                                onToggleBootAutoStart = { viewModel.toggleBootAutoStart(it) },
-                                onToggleDebugLog = { viewModel.toggleDebugLog(it) },
-                                onOpenDebugLogDialog = { viewModel.showDebugLogDialog(true) },
-                                onCleanCache = { viewModel.cleanCache() },
-                                onCacheLimitChange = { viewModel.setCacheLimitMB(it) },
-                                onCheckUpdate = { viewModel.checkUpdate(manual = true) },
-                                onShowInfo = { viewModel.showAnnotation(it) }
-                            )
+                Box(modifier = Modifier.fillMaxSize()) {
+                    key(selectedCategory) {
+                        val tabScrollState = scrollStates.getValue(selectedCategory)
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .verticalScroll(tabScrollState)
+                        ) {
+                            when (selectedCategory) {
+                                MenuItemId.WELCOME -> WelcomePage(
+                                    state = state.welcome,
+                                    onGrantAllPermissions = { viewModel.checkAndRequestNextPermission() },
+                                    onTogglePermission = { viewModel.openPermissionSetting(it) },
+                                    onShowInfo = { viewModel.showAnnotation(it) }
+                                )
+                                MenuItemId.XIAOOU_SCREEN -> XiaoOuPage(
+                                    state = state.xiaoou,
+                                    onToggleProjection = { viewModel.toggleProjection(it) },
+                                    onToggleShowAvatar = { viewModel.toggleShowAvatar(it) },
+                                    onToggleLiquidGlass = { viewModel.toggleLiquidGlassClock(it) },
+                                    onToggleMiniGear = { viewModel.toggleMiniGearFloat(it) },
+                                    onSelectMiniGearPosition = { viewModel.setMiniGearPosition(it) },
+                                    onToggleMiniGearRealtimeColorCalc = { viewModel.toggleMiniGearRealtimeColorCalc(it) },
+                                    onCommitSlotA = { viewModel.updateSlotA(it) },
+                                    onCommitSlotC = { viewModel.updateSlotC(it) },
+                                    onShowInfo = { viewModel.showAnnotation(it) },
+                                    onShowToast = { viewModel.showToast(it) }
+                                )
+                                MenuItemId.CUTE_PET -> CutePetPage(
+                                    state = state.cutePet,
+                                    onSelectPet = { viewModel.selectCutePet(it) },
+                                    onImportZip = { viewModel.importCutePetZip(it) },
+                                    onDeletePet = { viewModel.deleteCutePet(it) },
+                                    onRefreshStore = { viewModel.refreshCutePetStore(it) },
+                                    onLoadMoreStore = { viewModel.loadMoreCutePetStore() },
+                                    onDownloadStorePet = { viewModel.downloadStoreCutePet(it) },
+                                    onShowToast = { viewModel.showToast(it) },
+                                    onShowInfo = { viewModel.showAnnotation(it) },
+                                    activeTab = cutePetTab,
+                                    onTabChange = { cutePetTab = it }
+                                )
+                                MenuItemId.WEATHER_SERVICE -> WeatherPage(
+                                    state = state.weather,
+                                    onToggleUseCarOutsideTemp = { viewModel.toggleUseCarOutsideTemp(it) },
+                                    onToggleEnableQWeather = { viewModel.toggleEnableQWeather(it) },
+                                    onSaveHost = { viewModel.saveQWeatherHost(it) },
+                                    onSaveKey = { viewModel.saveQWeatherKey(it) },
+                                    onSilentPersistDraft = { host, key -> viewModel.persistQWeatherDraftSilently(host, key) },
+                                    onTestConnection = { viewModel.testQWeatherConnection() },
+                                    onClearCredentials = { viewModel.clearQWeatherCredentials() },
+                                    onRefreshWeather = { viewModel.refreshWeatherNow() },
+                                    onShowInfo = { viewModel.showAnnotation(it) },
+                                    isActive = true
+                                )
+                                MenuItemId.LYRICS_SETTINGS -> LyricsSettingsPage(
+                                    state = state.lyrics,
+                                    sources = state.sources,
+                                    onToggleSourceEnabled = { viewModel.toggleSourceEnabled(it) },
+                                    onReorderSources = { viewModel.reorderSources(it) },
+                                    onOpenSourceManagerDialog = { viewModel.showSourceManagerDialog(true) },
+                                    onUpdateSourcesFromUrl = { viewModel.updateSourcesFromUrl() },
+                                    onPreferTranslationChange = { viewModel.setPreferTranslationLyrics(it) },
+                                    onToggleShowDefaultClockWhenNoLyrics = { viewModel.toggleShowDefaultClockWhenNoLyrics(it) },
+                                    onTimeOffsetChange = { viewModel.setTimeOffset(it) },
+                                    onSaveCustomLyricUrl = { viewModel.saveCustomLyricUrl(it) },
+                                    onSaveCustomCoverUrl = { viewModel.saveCustomCoverUrl(it) },
+                                    onSaveCustomApiKey = { viewModel.saveCustomApiKey(it) },
+                                    onShowInfo = { viewModel.showAnnotation(it) }
+                                )
+                                MenuItemId.FULLSCREEN_LYRICS -> FullscreenLyricsPage(
+                                    state = state.lyrics,
+                                    onToggleMasterEnabled = { viewModel.toggleMasterLyrics(it) },
+                                    onSkinThemeChange = { viewModel.setSkinTheme(it) },
+                                    onSplitRatioChange = { viewModel.setSplitRatio(it) },
+                                    onCoverScaleChange = { viewModel.setCoverScale(it) },
+                                    onTitleFontSizeChange = { viewModel.setTitleFontSize(it) },
+                                    onLyricFontSizeChange = { viewModel.setLyricFontSize(it) },
+                                    onResetSlidersToCenter = { viewModel.resetSlidersToCenter() },
+                                    onShowInfo = { viewModel.showAnnotation(it) }
+                                )
+                                MenuItemId.SMART_SCENE -> SmartScenePage(
+                                    state = state.smartScene,
+                                    onToggleAmbientSync = { viewModel.toggleAmbientSync(it) },
+                                    onSelectColorMode = { viewModel.selectAmbientColorMode(it) },
+                                    onToggleFollowCarBrightness = { viewModel.setAmbientFollowCarBrightness(it) },
+                                    onCustomBrightnessChange = { viewModel.setAmbientCustomBrightness(it) },
+                                    onToggleTurnSignalSync = { viewModel.toggleTurnSignalSync(it) },
+                                    onToggleLaneChangeAssist = { viewModel.toggleLaneChangeAssist(it) },
+                                    onShowInfo = { viewModel.showAnnotation(it) }
+                                )
+                                MenuItemId.QUICK_CONTROL -> QuickControlPage(
+                                    state = state.quickControl,
+                                    notificationListenerGranted = state.welcome.permissions
+                                        .firstOrNull { it.id == "perm_notification" }?.granted == true,
+                                    onToggleSteeringWheelMediaControl = { viewModel.toggleSteeringWheelMediaControl(it) },
+                                    onToggleOilKeyTrunkControl = { viewModel.toggleOilKeyTrunkControl(it) },
+                                    onSelectOilKeyTriggerMode = { viewModel.setOilKeyTriggerMode(it) },
+                                    onOpenNotificationPermission = { viewModel.openPermissionSetting("perm_notification") },
+                                    onShowInfo = { viewModel.showAnnotation(it) }
+                                )
+                                MenuItemId.SERVICE_SETTINGS -> ServicePage(
+                                    state = state.service,
+                                    onToggleBootAutoStart = { viewModel.toggleBootAutoStart(it) },
+                                    onToggleDebugLog = { viewModel.toggleDebugLog(it) },
+                                    onOpenDebugLogDialog = { viewModel.showDebugLogDialog(true) },
+                                    onToggleRemoteSettings = { viewModel.toggleRemoteSettingsServer(it) },
+                                    onRefreshRemoteAddress = { viewModel.refreshRemoteServerAddress() },
+                                    onCleanCache = { viewModel.cleanCache() },
+                                    onCacheLimitChange = { viewModel.setCacheLimitMB(it) },
+                                    onCheckUpdate = { viewModel.checkUpdate(manual = true) },
+                                    onShowInfo = { viewModel.showAnnotation(it) }
+                                )
+                            }
                         }
                     }
                 }

@@ -48,13 +48,13 @@ sealed class CheckResult {
 
 /**
  * 小欧屏 (XiaoOuScreen) 车载应用自动更新管理器
- * 接入 Gitee 自动更新源: https://gitee.com/lee1080/xiao-ou-screen-release/raw/master/version.json
+ * 自建更新服务器: https://xiaoou.404060.xyz/version.json
  */
 class AppUpdateManager(private val context: Context) {
 
     companion object {
         private const val TAG = "AppUpdateManager"
-        const val UPDATE_JSON_URL = "https://gitee.com/lee1080/xiao-ou-screen-release/raw/master/version.json"
+        const val UPDATE_JSON_URL = "https://xiaoou.404060.xyz/version.json"
     }
 
     private val httpClient: OkHttpClient by lazy {
@@ -71,7 +71,7 @@ class AppUpdateManager(private val context: Context) {
      */
     suspend fun checkUpdate(): CheckResult = withContext(Dispatchers.IO) {
         try {
-            // 附加时间戳参数，强制穿透 Gitee Varnish/CDN 边缘节点缓存
+            // 附加时间戳参数，防止 HTTP 代理/路由器层缓存旧版本信息
             val cacheBustingUrl = "$UPDATE_JSON_URL?_t=${System.currentTimeMillis()}"
             val request = Request.Builder()
                 .url(cacheBustingUrl)

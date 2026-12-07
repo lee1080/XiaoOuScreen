@@ -629,11 +629,10 @@ class CarBottomLeftGearHudView @JvmOverloads constructor(
         val nowMs = android.os.SystemClock.uptimeMillis()
         val isSlidingAnim = slideAnimator?.isRunning == true || positionAnimator?.isRunning == true
         val elapsed = nowMs - lastGlassBlurUpdateTime
-        // 切档滑移或位置变换动画执行期间暂缓盒式模糊重算，直接复用当前快照，保证 60FPS 满帧无卡顿，平时节流至 2500ms
-        // 当底层天气转场/切歌切屏等外部请求重绘(isBackgroundDirty)时，收紧至 48ms (~20fps) 同步节流，确保与背景转场同频渐变无割裂感
+        // 切档滑移或位置变换动画执行期间暂缓盒式模糊重算，直接复用当前快照；
+        // 仅在首次绘制或外部明确标脏 (isBackgroundDirty) 时节流 >=48ms (~20fps) 重算，静默静止画面零周期模糊 CPU 开销
         val shouldUpdateBlur = !isSlidingAnim && (
             lastGlassBlurUpdateTime == 0L ||
-            elapsed >= 2500L ||
             (isBackgroundDirty && elapsed >= 48L)
         )
         if (shouldUpdateBlur) {
@@ -934,6 +933,7 @@ class CarBottomLeftGearHudView @JvmOverloads constructor(
             val startTint = adaptiveDominantTint
             val startLf = adaptiveLightFactor
             val startLum = adaptiveBgLuminance
+            var lastShaderUpdateMs = 0L
             adaptiveColorAnimator?.cancel()
             adaptiveColorAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
                 duration = 240L
@@ -943,7 +943,11 @@ class CarBottomLeftGearHudView @JvmOverloads constructor(
                     adaptiveDominantTint = argbEvaluator.evaluate(frac, startTint, newTint) as Int
                     adaptiveLightFactor = startLf + (newLightFactor - startLf) * frac
                     adaptiveBgLuminance = startLum + (lum - startLum) * frac
-                    setupShaders()
+                    val nowAnimMs = android.os.SystemClock.uptimeMillis()
+                    if (frac >= 0.99f || nowAnimMs - lastShaderUpdateMs >= 48L) {
+                        lastShaderUpdateMs = nowAnimMs
+                        setupShaders()
+                    }
                     invalidate()
                 }
                 start()
@@ -1134,6 +1138,9 @@ class CarBottomLeftGearHudView @JvmOverloads constructor(
 
     override fun onDetachedFromWindow() {
         dismiss()
+        if (!glassBgBitmap.isRecycled) glassBgBitmap.recycle()
+        if (!capsuleGlowAlphaBmp.isRecycled) capsuleGlowAlphaBmp.recycle()
+        if (!barGlowAlphaBmp.isRecycled) barGlowAlphaBmp.recycle()
         super.onDetachedFromWindow()
     }
 }

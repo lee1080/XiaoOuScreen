@@ -338,17 +338,16 @@ class SkinMinimalNeon(context: Context) : LyricsSkin(context) {
         }
 
         if (currentIndex in lyLineViews.indices) lyLineViews[currentIndex].apply {
-            KaraokeHelper.resetKaraoke(this, lyricLines[currentIndex].text)
+            KaraokeHelper.resetKaraoke(this, lyricLines[currentIndex].text, marqueeEnabled)
             alpha = 0.6f; setTextSize(TypedValue.COMPLEX_UNIT_SP, fontSizeSp / CURRENT_SCALE)
             setTextColor(Color.parseColor(DIM_COLOR)); typeface = Typeface.DEFAULT_BOLD
-            letterSpacing = 0.01f; setShadowLayer(0f, 0f, 0f, 0)
+            letterSpacing = 0.01f
         }
         currentIndex = target
         if (currentIndex in lyLineViews.indices) lyLineViews[currentIndex].apply {
             alpha = 1f; setTextSize(TypedValue.COMPLEX_UNIT_SP, fontSizeSp)
             typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.parseColor(NEON_COLOR))
             letterSpacing = -0.015f
-            setShadowLayer(dp(15).toFloat(), 0f, 0f, Color.parseColor(NEON_GLOW))
             val nextTs = lyricLines.getOrNull(currentIndex + 1)?.timestamp
             KaraokeHelper.applyKaraoke(
                 textView = this,

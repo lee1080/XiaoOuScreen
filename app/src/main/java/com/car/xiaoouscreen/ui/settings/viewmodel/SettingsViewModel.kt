@@ -16,6 +16,7 @@ import com.car.xiaoouscreen.BuildConfig
 import com.car.xiaoouscreen.data.QWeatherConfigManager
 import com.car.xiaoouscreen.data.QWeatherRepository
 import com.car.xiaoouscreen.location.CarGpsManager
+import com.car.xiaoouscreen.remote.RemoteSettingsManager
 import com.car.xiaoouscreen.service.WeatherOverlayService
 import com.car.xiaoouscreen.updater.AppUpdateManager
 import com.car.xiaoouscreen.updater.CheckResult
@@ -44,6 +45,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -75,6 +78,12 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    private val vehicleModelListener = object : com.car.xiaoouscreen.car.CarGearManager.VehicleModelTypeListener {
+        override fun onVehicleModelTypeChanged(profile: com.car.xiaoouscreen.car.VehicleModelProfile) {
+            applyVehicleModelToUi(profile.modelType)
+        }
+    }
+
     init {
         loadPersistedSettings()
         refreshSourcesAsync()
@@ -85,6 +94,7 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
             com.car.xiaoouscreen.car.CarGearManager.getInstance(context).apply {
                 init()
                 registerOutsideTempListener(outsideTempListener)
+                registerVehicleModelTypeListener(vehicleModelListener)
             }
         } catch (_: Exception) {}
 
@@ -163,6 +173,80 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                 checkUpdate(manual = false)
             } catch (_: Exception) {}
         }
+
+        // 观察萌宠预设列表、选中项、实时状态与官网萌宠商店状态
+        try {
+            com.car.xiaoouscreen.pet.CutePetManager.init(context)
+            com.car.xiaoouscreen.pet.CutePetSignalCoordinator.init(context)
+            com.car.xiaoouscreen.pet.CutePetStoreManager.init(context)
+            viewModelScope.launch {
+                com.car.xiaoouscreen.pet.CutePetManager.presets.collectLatest { list ->
+                    _uiState.update { it.copy(cutePet = it.cutePet.copy(presets = list)) }
+                }
+            }
+            viewModelScope.launch {
+                com.car.xiaoouscreen.pet.CutePetManager.selectedPetId.collectLatest { id ->
+                    _uiState.update { it.copy(cutePet = it.cutePet.copy(selectedPetId = id)) }
+                }
+            }
+            viewModelScope.launch {
+                com.car.xiaoouscreen.pet.CutePetSignalCoordinator.targetState.collectLatest { st ->
+                    _uiState.update { it.copy(cutePet = it.cutePet.copy(currentTargetState = st)) }
+                }
+            }
+            viewModelScope.launch {
+                com.car.xiaoouscreen.pet.CutePetStoreManager.state.collectLatest { storeState ->
+                    _uiState.update { it.copy(cutePet = it.cutePet.copy(store = storeState)) }
+                }
+            }
+        } catch (_: Exception) {}
+
+        // 绑定手机端远程设置服务总线，双向实时同步状态
+        try {
+            RemoteSettingsManager.attachViewModel(this)
+            viewModelScope.launch {
+                RemoteSettingsManager.serverState.collectLatest { srv ->
+                    _uiState.update { current ->
+                        current.copy(
+                            service = current.service.copy(
+                                remoteServerRunning = srv.isRunning,
+                                remoteServerUrl = srv.primaryUrl,
+                                remoteServerInterfaceLabel = srv.primaryInterfaceLabel,
+                                remoteServerAlternateUrls = srv.alternateUrls,
+                                remoteServerPort = srv.port,
+                                remoteConnectedClients = srv.connectedClients,
+                                remoteServerError = srv.errorMessage
+                            )
+                        )
+                    }
+                }
+            }
+            viewModelScope.launch {
+                _uiState
+                    .map { st ->
+                        listOf(
+                            st.xiaoou,
+                            st.cutePet.presets,
+                            st.cutePet.selectedPetId,
+                            st.cutePet.store,
+                            st.weather,
+                            st.lyrics,
+                            st.smartScene,
+                            st.quickControl,
+                            st.sources,
+                            st.currentMusicTitle,
+                            st.service.bootAutoStart,
+                            st.service.debugLogEnabled,
+                            st.service.cacheLimitMB,
+                            st.service.cacheTotalMB
+                        )
+                    }
+                    .distinctUntilChanged()
+                    .collectLatest {
+                        RemoteSettingsManager.notifyStateChanged()
+                    }
+            }
+        } catch (_: Exception) {}
     }
 
     /**
@@ -175,12 +259,17 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         val miniGearFloat = try { PrefsManager.isBottomLeftGearHudEnabled() } catch (_: Exception) { true }
         val miniGearPosition = try { PrefsManager.getMiniGearPosition() } catch (_: Exception) { 0 }
         val miniGearRealtimeColorCalc = try { PrefsManager.isMiniGearRealtimeColorEnabled() } catch (_: Exception) { false }
-        val slotA = try {
+        val modelType = try {
+            com.car.xiaoouscreen.car.CarGearManager.getInstance(context).getVehicleModelType()
+        } catch (_: Exception) { com.car.xiaoouscreen.car.VehicleModelType.UNKNOWN }
+        val rawSlotA = try {
             XiaoOuSlotType.fromId(PrefsManager.getXiaoOuSlotA(), XiaoOuSlotType.WEATHER)
         } catch (_: Exception) { XiaoOuSlotType.WEATHER }
-        val slotC = try {
+        val rawSlotC = try {
             XiaoOuSlotType.fromId(PrefsManager.getXiaoOuSlotC(), XiaoOuSlotType.ALBUM_COVER)
         } catch (_: Exception) { XiaoOuSlotType.ALBUM_COVER }
+        val slotA = XiaoOuSlotType.fallbackIfUnsupported(rawSlotA, modelType, rawSlotC)
+        val slotC = XiaoOuSlotType.fallbackIfUnsupported(rawSlotC, modelType, slotA)
 
         val splitRatio = try { (PrefsManager.getSplitRatio() * 100f).roundToInt().coerceIn(15, 80) } catch (_: Exception) { 25 }
         val rawDpi = try { PrefsManager.getDpiScale() } catch (_: Exception) { 0.85f }
@@ -193,6 +282,7 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         val lyricFontSize = rawFontSize.roundToInt().coerceIn(50, 130)
 
         val timeOffset = try { PrefsManager.lyricsOffsetMs.toInt().coerceIn(-2000, 2000) } catch (_: Exception) { 0 }
+        val preferTranslationLyrics = try { PrefsManager.isPreferTranslationLyrics() } catch (_: Exception) { false }
         val showDefaultClockWhenNoLyrics = try { PrefsManager.isShowDefaultClockWhenNoLyrics() } catch (_: Exception) { true }
         val longMarquee = true
 
@@ -202,6 +292,7 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         val customLyricUrl = try { PrefsManager.getLyricsApiUrl() } catch (_: Exception) { "" }
         val customCoverUrl = try { PrefsManager.getCoverApiUrl() } catch (_: Exception) { "" }
         val customApiKey = try { PrefsManager.getApiKey() } catch (_: Exception) { "" }
+        val savedSourceUrl = try { LyricsSourceManager.getSavedSubscriptionUrl() } catch (_: Exception) { "" }
 
         val bootAutoStart = try { PrefsManager.isAutoStartBoot() } catch (_: Exception) { true }
         val debugLogEnabled = try { PrefsManager.isLogEnabled() } catch (_: Exception) { false }
@@ -225,6 +316,7 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                 LyricSourceItemState(
                     id = src.id,
                     name = src.name,
+                    version = src.version,
                     category = if (isDefault) "默认内置源"
                     else if (src.name.contains("krc", true) || src.description.contains("krc", true)) "逐字KRC"
                     else if (src.name.contains("qrc", true) || src.description.contains("qrc", true)) "逐字QRC"
@@ -250,6 +342,14 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         val ambientSensitivity = try { PrefsManager.getAmbientLightSensitivity().coerceIn(50, 150) } catch (_: Exception) { 100 }
         val turnSignalSyncEnabled = try { PrefsManager.isTurnSignalSyncEnabled() } catch (_: Exception) { true }
         val laneChangeAssistEnabled = try { PrefsManager.isLaneChangeAssistEnabled() } catch (_: Exception) { true }
+
+        // 快捷控制 · 原车快捷键
+        val steeringWheelMediaControlEnabled =
+            try { PrefsManager.isSteeringWheelMediaControlEnabled() } catch (_: Exception) { false }
+        val oilKeyTrunkEnabled =
+            try { PrefsManager.isOilKeyTrunkEnabled() } catch (_: Exception) { false }
+        val oilKeyTriggerMode =
+            try { PrefsManager.getOilKeyTriggerMode() } catch (_: Exception) { PrefsManager.OIL_KEY_TRIGGER_SHORT }
 
         _uiState.update { current ->
             current.copy(
@@ -282,10 +382,12 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                     titleFontSize = titleFontSize,
                     lyricFontSize = lyricFontSize,
                     timeOffset = timeOffset,
+                    preferTranslationLyrics = preferTranslationLyrics,
                     showDefaultClockWhenNoLyrics = showDefaultClockWhenNoLyrics,
                     customLyricUrl = customLyricUrl,
                     customCoverUrl = customCoverUrl,
-                    customApiKey = customApiKey
+                    customApiKey = customApiKey,
+                    savedSourceUrl = savedSourceUrl
                 ),
                 smartScene = current.smartScene.copy(
                     ambientSyncMasterEnabled = ambientSyncMasterEnabled,
@@ -303,6 +405,11 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                     effectiveScale = com.car.xiaoouscreen.car.AmbientLightManager.effectiveScale.value,
                     turnSignalSyncEnabled = turnSignalSyncEnabled,
                     laneChangeAssistEnabled = laneChangeAssistEnabled
+                ),
+                quickControl = current.quickControl.copy(
+                    steeringWheelMediaControlEnabled = steeringWheelMediaControlEnabled,
+                    oilKeyTrunkEnabled = oilKeyTrunkEnabled,
+                    oilKeyTriggerMode = oilKeyTriggerMode
                 ),
                 sources = sourcesList,
                 service = current.service.copy(
@@ -324,6 +431,7 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                     LyricSourceItemState(
                         id = src.id,
                         name = src.name,
+                        version = src.version,
                         category = if (isDefault) "默认内置源"
                         else if (src.script.contains("krc", true) || src.name.contains("krc", true)) "逐字KRC"
                         else if (src.script.contains("qrc", true) || src.name.contains("qrc", true)) "逐字QRC"
@@ -558,33 +666,62 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         )
     }
 
+    private fun applyVehicleModelToUi(modelType: com.car.xiaoouscreen.car.VehicleModelType) {
+        val current = _uiState.value.xiaoou
+        val safeA = XiaoOuSlotType.fallbackIfUnsupported(current.slotA, modelType, current.slotC)
+        val safeC = XiaoOuSlotType.fallbackIfUnsupported(current.slotC, modelType, safeA)
+        val slotsAdjusted = (safeA != current.slotA || safeC != current.slotC)
+        if (current.vehicleModelType == modelType && !slotsAdjusted) return
+
+        _uiState.update {
+            it.copy(
+                xiaoou = it.xiaoou.copy(
+                    vehicleModelType = modelType,
+                    slotA = safeA,
+                    slotC = safeC
+                )
+            )
+        }
+        if (slotsAdjusted) {
+            try {
+                PrefsManager.setXiaoOuSlotA(safeA.id)
+                PrefsManager.setXiaoOuSlotC(safeC.id)
+                WeatherOverlayService.updateSlotLayout(context, safeA.id, safeC.id)
+            } catch (e: Exception) {
+                Log.w(TAG, "applyVehicleModelToUi sync slot failed: ${e.message}")
+            }
+        }
+    }
+
     fun updateSlotA(slotType: XiaoOuSlotType) {
         val current = _uiState.value.xiaoou
-        if (current.slotA == slotType) return
-        _uiState.update { it.copy(xiaoou = it.xiaoou.copy(slotA = slotType)) }
+        val target = XiaoOuSlotType.fallbackIfUnsupported(slotType, current.vehicleModelType, current.slotC)
+        if (current.slotA == target) return
+        _uiState.update { it.copy(xiaoou = it.xiaoou.copy(slotA = target)) }
         try {
-            PrefsManager.setXiaoOuSlotA(slotType.id)
-            WeatherOverlayService.updateSlotLayout(context, slotType.id, current.slotC.id)
+            PrefsManager.setXiaoOuSlotA(target.id)
+            WeatherOverlayService.updateSlotLayout(context, target.id, current.slotC.id)
         } catch (e: Exception) {
             Log.w(TAG, "updateSlotA failed: ${e.message}")
         }
         val isProj = current.isProjecting || WeatherOverlayService.instance?.isShowing() == true
-        showToast("A 区域已切换为「${slotType.title}」${if (isProj) " · 已同步小欧屏" else " · 开启投屏时生效"}")
+        showToast("A 区域已切换为「${target.title}」${if (isProj) " · 已同步小欧屏" else " · 开启投屏时生效"}")
     }
 
     fun updateSlotC(slotType: XiaoOuSlotType) {
         val current = _uiState.value.xiaoou
         if (current.showAvatar) return
-        if (current.slotC == slotType) return
-        _uiState.update { it.copy(xiaoou = it.xiaoou.copy(slotC = slotType)) }
+        val target = XiaoOuSlotType.fallbackIfUnsupported(slotType, current.vehicleModelType, current.slotA)
+        if (current.slotC == target) return
+        _uiState.update { it.copy(xiaoou = it.xiaoou.copy(slotC = target)) }
         try {
-            PrefsManager.setXiaoOuSlotC(slotType.id)
-            WeatherOverlayService.updateSlotLayout(context, current.slotA.id, slotType.id)
+            PrefsManager.setXiaoOuSlotC(target.id)
+            WeatherOverlayService.updateSlotLayout(context, current.slotA.id, target.id)
         } catch (e: Exception) {
             Log.w(TAG, "updateSlotC failed: ${e.message}")
         }
         val isProj = current.isProjecting || WeatherOverlayService.instance?.isShowing() == true
-        showToast("C 区域已切换为「${slotType.title}」${if (isProj) " · 已同步小欧屏" else " · 开启投屏时生效"}")
+        showToast("C 区域已切换为「${target.title}」${if (isProj) " · 已同步小欧屏" else " · 开启投屏时生效"}")
     }
 
     fun toggleLiquidGlassClock(enabled: Boolean) {
@@ -626,6 +763,76 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         } catch (_: Exception) {}
         val isProj = _uiState.value.xiaoou.isProjecting || WeatherOverlayService.instance?.isShowing() == true
         showToast("「微型档位实时背景自适应」已${if (enabled) "开启" else "关闭"}${if (isProj) " · 已实时生效" else ""}")
+    }
+
+    // ==================== 模块 2.5：萌宠设置 ====================
+
+    fun selectCutePet(petId: String) {
+        val ok = com.car.xiaoouscreen.pet.CutePetManager.selectPreset(petId)
+        if (ok) {
+            val preset = com.car.xiaoouscreen.pet.CutePetManager.getSelectedPreset()
+            if (preset != null) {
+                showToast("已切换萌宠预设：「${preset.name}」")
+            }
+        }
+    }
+
+    fun importCutePetZip(uri: Uri) {
+        if (_uiState.value.cutePet.isImporting) return
+        _uiState.update { it.copy(cutePet = it.cutePet.copy(isImporting = true)) }
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                com.car.xiaoouscreen.pet.CutePetManager.importFromZip(context, uri)
+            }
+            _uiState.update { it.copy(cutePet = it.cutePet.copy(isImporting = false)) }
+            result.fold(
+                onSuccess = { preset ->
+                    showToast("成功导入萌宠「${preset.name}」并已自动启用")
+                },
+                onFailure = { err ->
+                    showToast("导入萌宠包失败：${err.message ?: "格式不支持"}")
+                }
+            )
+        }
+    }
+
+    fun deleteCutePet(petId: String) {
+        val targetName = _uiState.value.cutePet.presets.firstOrNull { it.id == petId }?.name ?: "该萌宠"
+        val result = com.car.xiaoouscreen.pet.CutePetManager.deletePreset(petId)
+        result.fold(
+            onSuccess = { showToast("已删除萌宠预设「$targetName」") },
+            onFailure = { err -> showToast(err.message ?: "删除失败") }
+        )
+    }
+
+    fun refreshCutePetStore(query: String = _uiState.value.cutePet.store.searchQuery) {
+        com.car.xiaoouscreen.pet.CutePetStoreManager.loadFirstPage(context, query)
+    }
+
+    fun loadMoreCutePetStore() {
+        com.car.xiaoouscreen.pet.CutePetStoreManager.loadNextPage(context)
+    }
+
+    fun downloadStoreCutePet(item: com.car.xiaoouscreen.data.WorkshopApiClient.WorkshopItem) {
+        if (item.isCloudOnly) {
+            showToast("网盘资源请在官网下载后通过本地 ZIP 导入")
+            return
+        }
+        com.car.xiaoouscreen.pet.CutePetStoreManager.downloadAndInstall(
+            context = context,
+            item = item
+        ) { result ->
+            viewModelScope.launch(Dispatchers.Main) {
+                result.fold(
+                    onSuccess = { preset ->
+                        showToast("已下载并启用萌宠「${preset.name}」")
+                    },
+                    onFailure = { err ->
+                        showToast(err.message ?: "下载失败，请稍后重试")
+                    }
+                )
+            }
+        }
     }
 
     // ==================== 模块 3：天气服务设置 ====================
@@ -953,6 +1160,21 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { it.copy(lyrics = it.lyrics.copy(showDefaultClockWhenNoLyrics = enabled)) }
     }
 
+    fun setPreferTranslationLyrics(preferTranslation: Boolean) {
+        PrefsManager.setPreferTranslationLyrics(preferTranslation)
+        _uiState.update { it.copy(lyrics = it.lyrics.copy(preferTranslationLyrics = preferTranslation)) }
+        try {
+            val service = WeatherOverlayService.instance
+            if (service != null) {
+                service.updateLyricsRuntimeSettings()
+            } else {
+                context.sendBroadcast(Intent(WeatherOverlayService.ACTION_UPDATE_LYRICS_SETTINGS).apply {
+                    setPackage(context.packageName)
+                })
+            }
+        } catch (_: Exception) {}
+    }
+
     fun resetSlidersToCenter() {
         _uiState.update { current ->
             current.copy(
@@ -1007,12 +1229,59 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { it.copy(sources = refreshed) }
     }
 
-    fun onSourcesImported(importedList: List<LyricsSource>) {
+    fun onSourcesImported(importedList: List<LyricsSource>, sourceUrl: String? = null) {
+        val trimmedUrl = sourceUrl?.trim().orEmpty()
+        if (trimmedUrl.isNotBlank()) {
+            LyricsSourceManager.saveSubscriptionUrl(trimmedUrl)
+        }
         if (importedList.isNotEmpty()) {
             showToast("成功导入 ${importedList.size} 个歌词源")
         }
         val refreshed = loadSourcesFromManager()
-        _uiState.update { it.copy(sources = refreshed) }
+        val latestUrl = LyricsSourceManager.getSavedSubscriptionUrl()
+        _uiState.update {
+            it.copy(
+                sources = refreshed,
+                lyrics = it.lyrics.copy(savedSourceUrl = latestUrl)
+            )
+        }
+    }
+
+    /**
+     * 手动点击“更新”从已记录的订阅链接拉取并覆盖更新至最新歌词源
+     */
+    fun updateSourcesFromUrl(url: String? = null) {
+        if (_uiState.value.lyrics.isUpdatingSources) return
+        val targetUrl = url?.trim().takeIf { !it.isNullOrBlank() }
+            ?: _uiState.value.lyrics.savedSourceUrl.ifBlank { LyricsSourceManager.getSavedSubscriptionUrl() }
+        if (targetUrl.isBlank()) {
+            showToast("请先输入并导入有效的歌词源链接")
+            return
+        }
+
+        _uiState.update { it.copy(lyrics = it.lyrics.copy(isUpdatingSources = true)) }
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                LyricsSourceManager.updateFromSubscriptionUrl(targetUrl)
+            }
+            result.onSuccess { updated ->
+                val refreshed = loadSourcesFromManager()
+                val latestUrl = LyricsSourceManager.getSavedSubscriptionUrl()
+                _uiState.update {
+                    it.copy(
+                        sources = refreshed,
+                        lyrics = it.lyrics.copy(
+                            savedSourceUrl = latestUrl,
+                            isUpdatingSources = false
+                        )
+                    )
+                }
+                showToast("已手动更新 ${updated.size} 个歌词源至最新版")
+            }.onFailure { err ->
+                _uiState.update { it.copy(lyrics = it.lyrics.copy(isUpdatingSources = false)) }
+                showToast("更新歌词源失败: ${err.message}")
+            }
+        }
     }
 
     fun reorderSources(orderedIds: List<String>) {
@@ -1069,6 +1338,41 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { it.copy(service = it.service.copy(debugLogEnabled = enabled)) }
         try { PrefsManager.setLogEnabled(enabled) } catch (_: Exception) {}
         showToast("调试日志记录已${if (enabled) "开启" else "关闭"}")
+    }
+
+    fun toggleRemoteSettingsServer(enabled: Boolean) {
+        if (enabled) {
+            viewModelScope.launch(Dispatchers.IO) {
+                val res = RemoteSettingsManager.startServer(context)
+                withContext(Dispatchers.Main) {
+                    if (res.isRunning && res.primaryUrl.isNotBlank()) {
+                        showToast("手机设置服务已开启，请使用同一网络手机扫码访问")
+                    } else if (res.isRunning) {
+                        showToast("服务已启动，请连接 Wi-Fi 或开启热点后刷新地址")
+                    } else {
+                        showToast(res.errorMessage ?: "启动手机设置服务失败")
+                    }
+                }
+            }
+        } else {
+            RemoteSettingsManager.stopServer()
+            showToast("手机设置服务已关闭")
+        }
+    }
+
+    fun refreshRemoteServerAddress(silent: Boolean = false) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = RemoteSettingsManager.refreshNetworkAddress()
+            if (!silent) {
+                withContext(Dispatchers.Main) {
+                    if (res.primaryUrl.isNotBlank()) {
+                        showToast("监听地址已更新：${res.primaryUrl}")
+                    } else {
+                        showToast("未检测到可用局域网 IP，请确认车机已连 Wi-Fi 或热点")
+                    }
+                }
+            }
+        }
     }
 
     fun refreshCacheSize() {
@@ -1163,14 +1467,17 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         showToast(if (coverEnabled) "已选择：根据封面颜色变换" else "已选择：使用系统设置颜色")
     }
 
+    @Suppress("UNUSED_PARAMETER")
     fun toggleAmbientColorFollowsCover(enabled: Boolean) {
         selectAmbientColorMode(isCoverMode = true)
     }
 
+    @Suppress("UNUSED_PARAMETER")
     fun toggleAmbientRandomColor(enabled: Boolean) {
         selectAmbientColorMode(isCoverMode = false)
     }
 
+    @Suppress("UNUSED_PARAMETER")
     fun setAmbientSensitivity(percent: Int = 100) {
         PrefsManager.setAmbientLightSensitivity(100)
         try {
@@ -1231,6 +1538,66 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
             AppLogger.w("SettingsViewModel", "updateLaneChangeAssistState failed: ${e.message}")
         }
         showToast(if (enabled) "已开启变道辅助联动" else "已关闭变道辅助联动")
+    }
+
+    // ----------------------------------------------------
+    // 快捷控制 · 原车快捷键
+    // ----------------------------------------------------
+
+    fun toggleSteeringWheelMediaControl(enabled: Boolean) {
+        try {
+            com.car.xiaoouscreen.car.SteeringWheelKeyManager.getInstance(context).setEnabled(enabled)
+        } catch (e: Exception) {
+            PrefsManager.setSteeringWheelMediaControlEnabled(enabled)
+            AppLogger.w("SettingsViewModel", "toggleSteeringWheelMediaControl failed: ${e.message}")
+        }
+        _uiState.update {
+            it.copy(quickControl = it.quickControl.copy(steeringWheelMediaControlEnabled = enabled))
+        }
+        showToast(
+            if (enabled) "已开启方向盘上一曲/下一曲兼容三方播放器"
+            else "已关闭方向盘上一曲/下一曲兼容三方播放器"
+        )
+    }
+
+    fun toggleOilKeyTrunkControl(enabled: Boolean) {
+        try {
+            com.car.xiaoouscreen.car.OilKeyTrunkManager.getInstance(context).setEnabled(enabled)
+        } catch (e: Exception) {
+            PrefsManager.setOilKeyTrunkEnabled(enabled)
+            AppLogger.w("SettingsViewModel", "toggleOilKeyTrunkControl failed: ${e.message}")
+        }
+        _uiState.update {
+            it.copy(quickControl = it.quickControl.copy(oilKeyTrunkEnabled = enabled))
+        }
+        showToast(
+            if (enabled) "已开启加油键改开关后备箱（不屏蔽原车功能）"
+            else "已关闭加油键改开关后备箱"
+        )
+    }
+
+    fun setOilKeyTriggerMode(mode: String) {
+        val normalized = if (mode == PrefsManager.OIL_KEY_TRIGGER_LONG) {
+            PrefsManager.OIL_KEY_TRIGGER_LONG
+        } else {
+            PrefsManager.OIL_KEY_TRIGGER_SHORT
+        }
+        try {
+            com.car.xiaoouscreen.car.OilKeyTrunkManager.getInstance(context).setTriggerMode(normalized)
+        } catch (e: Exception) {
+            PrefsManager.setOilKeyTriggerMode(normalized)
+            AppLogger.w("SettingsViewModel", "setOilKeyTriggerMode failed: ${e.message}")
+        }
+        _uiState.update {
+            it.copy(quickControl = it.quickControl.copy(oilKeyTriggerMode = normalized))
+        }
+        showToast(
+            if (normalized == PrefsManager.OIL_KEY_TRIGGER_LONG) {
+                "已设为长按加油键开关后备箱"
+            } else {
+                "已设为短按加油键开关后备箱"
+            }
+        )
     }
 
     fun setCacheLimitMB(limitMB: Int) {
@@ -1363,8 +1730,12 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
 
     override fun onCleared() {
         super.onCleared()
+        RemoteSettingsManager.detachViewModel(this)
         try {
-            com.car.xiaoouscreen.car.CarGearManager.getInstance(context).unregisterOutsideTempListener(outsideTempListener)
+            com.car.xiaoouscreen.car.CarGearManager.getInstance(context).apply {
+                unregisterOutsideTempListener(outsideTempListener)
+                unregisterVehicleModelTypeListener(vehicleModelListener)
+            }
         } catch (_: Exception) {}
     }
 }

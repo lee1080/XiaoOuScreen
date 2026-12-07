@@ -28,6 +28,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.car.xiaoouscreen.R
+import com.car.xiaoouscreen.car.CarTireParser
+import com.car.xiaoouscreen.car.TirePressureInfo
 import com.car.xiaoouscreen.car.AmbientLightManager
 import com.car.xiaoouscreen.car.CarCallManager
 import com.car.xiaoouscreen.car.CarGearManager
@@ -175,6 +177,14 @@ class CarSubscreenActivity : AppCompatActivity(),
         }
     }
 
+    private val tireInfoListener = object : CarGearManager.TireInfoListener {
+        override fun onTireInfoChanged(info: TirePressureInfo) {
+            runOnUiThread {
+                weatherCanvasView.setTireInfo(info)
+            }
+        }
+    }
+
     private val outsideTempListener = object : CarGearManager.OutsideTempListener {
         override fun onOutsideTempChanged(tempCelsius: Float) {
             runOnUiThread {
@@ -203,6 +213,14 @@ class CarSubscreenActivity : AppCompatActivity(),
         override fun onRpmChanged(info: CarGearManager.RpmInfo) {
             runOnUiThread {
                 weatherCanvasView.setRpmInfo(info)
+            }
+        }
+    }
+
+    private val speedListener = object : CarGearManager.VehicleSpeedListener {
+        override fun onVehicleSpeedChanged(info: CarGearManager.VehicleSpeedInfo) {
+            runOnUiThread {
+                weatherCanvasView.setVehicleSpeedInfo(info)
             }
         }
     }
@@ -371,6 +389,8 @@ class CarSubscreenActivity : AppCompatActivity(),
                     lyricsContainerView.getSkin()?.scaleFactor = PrefsManager.getDpiScale()
                     lyricsContainerView.getSkin()?.infoFontScale = PrefsManager.getInfoFontScale()
                     lyricsContainerView.getSkin()?.lyricsOffsetMs = PrefsManager.lyricsOffsetMs
+                    lyricsContainerView.refreshLanguageMode()
+                    weatherCanvasView.refreshLanguageMode()
 
                     if (PrefsManager.isStandaloneLyricsEnabled()) {
                         if (isMusicPlaying) {
@@ -388,6 +408,7 @@ class CarSubscreenActivity : AppCompatActivity(),
                     val cover = intent.getStringExtra(WeatherOverlayService.EXTRA_MUSIC_COVER)
                     val pkg = intent.getStringExtra("extra_music_package") ?: ""
                     val mediaId = intent.getStringExtra("extra_music_media_id") ?: ""
+                    com.car.xiaoouscreen.pet.CutePetSignalCoordinator.onSimulatedMusicPlayingChanged(playing, "ActivitySimulate")
                     onTrackStateChanged(CurrentTrack(title = title, artist = artist, isPlaying = playing, position = 15000L, duration = duration, nativeCoverUrl = cover, packageName = pkg, mediaId = mediaId))
                 }
                 WeatherOverlayService.ACTION_SIMULATE_BATTERY -> {
@@ -402,6 +423,9 @@ class CarSubscreenActivity : AppCompatActivity(),
                     } else null
                     val low = intent.getBooleanExtra(WeatherOverlayService.EXTRA_BATTERY_LOW, false)
                     CarGearManager.getInstance(this@CarSubscreenActivity).simulateBattery(voltage, soh, soc, low)
+                }
+                WeatherOverlayService.ACTION_SIMULATE_TIRE -> {
+                    CarTireParser.dispatchSimulatedIntent(this@CarSubscreenActivity, intent)
                 }
                 WeatherOverlayService.ACTION_SIMULATE_TEMPS -> {
                     val outT = if (intent.hasExtra(WeatherOverlayService.EXTRA_OUTSIDE_TEMP)) {
@@ -438,6 +462,16 @@ class CarSubscreenActivity : AppCompatActivity(),
                     } else null
                     val resetPeaks = intent.getBooleanExtra(WeatherOverlayService.EXTRA_RPM_RESET_PEAKS, false)
                     CarGearManager.getInstance(this@CarSubscreenActivity).simulateRpm(eng, mot, resetPeaks)
+                }
+                WeatherOverlayService.ACTION_SIMULATE_SPEED -> {
+                    val speed = intent.getFloatExtra("speed", 0f)
+                    val valid = intent.getBooleanExtra("valid", true)
+                    val gear = intent.getIntExtra("gear", -1).takeIf { it in 1..8 }
+                    val targetGear = intent.getIntExtra("target_gear", -1).takeIf { it in 1..8 } ?: 0
+                    CarGearManager.getInstance(this@CarSubscreenActivity).simulateVehicleSpeed(speed, valid)
+                    if (gear != null) {
+                        CarGearManager.getInstance(this@CarSubscreenActivity).simulateTcuGear(gear, targetGear)
+                    }
                 }
                 WeatherOverlayService.ACTION_SIMULATE_LANE_CHANGE -> {
                     val left = intent.getIntExtra(WeatherOverlayService.EXTRA_LANE_LEFT_WARNING, 0)
@@ -522,20 +556,25 @@ class CarSubscreenActivity : AppCompatActivity(),
             registerListener(this@CarSubscreenActivity)
             registerDriveModeListener(this@CarSubscreenActivity)
             registerBatteryInfoListener(batteryInfoListener)
+            registerTireInfoListener(tireInfoListener)
             registerOutsideTempListener(outsideTempListener)
             registerCabinTempListener(cabinTempListener)
             registerMotorPowerListener(motorPowerListener)
             registerRpmListener(rpmListener)
+            registerVehicleSpeedListener(speedListener)
             registerLaneChangeAlertListener(laneChangeAlertListener)
             registerTurnSignalListener(turnSignalListener)
             refreshCabinTempNow()
             refreshBatteryInfoNow()
+            refreshTireInfoNow()
         }
         weatherCanvasView.setBatteryInfo(carManager.getCurrentBatteryInfo())
+        weatherCanvasView.setTireInfo(carManager.getCurrentTireInfo())
         weatherCanvasView.setCarOutsideTempC(carManager.getCurrentOutsideTempC())
         weatherCanvasView.setCarCabinTempC(carManager.getCurrentCabinTempC())
         weatherCanvasView.setMotorPowerInfo(carManager.getCurrentMotorPowerInfo())
         weatherCanvasView.setRpmInfo(carManager.getCurrentRpmInfo())
+        weatherCanvasView.setVehicleSpeedInfo(carManager.getCurrentVehicleSpeedInfo())
         weatherCanvasView.setLaneChangeAlert(carManager.currentLaneChangeAlert)
         weatherCanvasView.setTurnSignalInfo(carManager.currentTurnSignalInfo)
         smartSceneOverlayView.setLaneChangeAlert(carManager.currentLaneChangeAlert)
@@ -568,10 +607,12 @@ class CarSubscreenActivity : AppCompatActivity(),
             addAction(WeatherOverlayService.ACTION_UPDATE_LYRICS_SETTINGS)
             addAction(WeatherOverlayService.ACTION_SIMULATE_MUSIC)
             addAction(WeatherOverlayService.ACTION_SIMULATE_BATTERY)
+            addAction(WeatherOverlayService.ACTION_SIMULATE_TIRE)
             addAction(WeatherOverlayService.ACTION_SIMULATE_TEMPS)
             addAction(WeatherOverlayService.ACTION_SIMULATE_GFORCE)
             addAction(WeatherOverlayService.ACTION_SIMULATE_MOTOR_POWER)
             addAction(WeatherOverlayService.ACTION_SIMULATE_RPM)
+            addAction(WeatherOverlayService.ACTION_SIMULATE_SPEED)
             addAction(WeatherOverlayService.ACTION_SIMULATE_LANE_CHANGE)
             addAction(WeatherOverlayService.ACTION_SIMULATE_TURN_SIGNAL)
         }
@@ -763,19 +804,26 @@ class CarSubscreenActivity : AppCompatActivity(),
         }
     }
 
+    private fun buildLiveSingleLineLyrics(text: String): List<LyricLine> {
+        return listOf(
+            LyricLine(timestamp = 0L, text = text),
+            LyricLine(timestamp = 86_400_000L, text = "")
+        )
+    }
+
     private fun onNotificationLyricChanged(notifLyric: NotificationLyric?) {
         if (notifLyric == null || notifLyric.text.isBlank()) return
         if (!isMusicPlaying) return
 
         // 核心兜底策略：如果当前尚未匹配到全量完整歌词 (例如处于 WAITING_DURATION、RETRYABLE_PENDING、或弱网断网中)，
-        // 立即使用通知栏实时动态嗅探出的单行歌词进行平滑渲染，消灭等待期与弱网空白！
+        // 立即使用通知栏或蓝牙实时单句歌词进行平滑渲染，消灭等待期与弱网空白！
         if (currentMatchStatus != LyricsMatchStatus.MATCHED) {
-            val singleLine = listOf(
-                LyricLine(timestamp = 0L, text = notifLyric.text),
-                LyricLine(timestamp = 86_400_000L, text = "")
-            )
+            val singleLine = buildLiveSingleLineLyrics(notifLyric.text)
             currentLyricLines = singleLine
             lyricsContainerView.setLyrics(singleLine)
+            if (PrefsManager.isStandaloneLyricsEnabled() && currentPage != ActivePage.LYRICS) {
+                switchToLyricsPage(smooth = true)
+            }
         }
     }
 
@@ -989,10 +1037,10 @@ class CarSubscreenActivity : AppCompatActivity(),
         lyricsContainerView.setCoverUrl(coverUrl)
         weatherCanvasView.setAlbumCoverUrl(coverUrl, smooth = smooth)
         com.carlyrics.util.LyricsCacheManager.loadCoverBitmapScaled(this@CarSubscreenActivity, coverUrl, 320) { bmp: android.graphics.Bitmap? ->
-            if (bmp != null) {
+            if (bmp != null && lastCoverUrl == coverUrl) {
                 lyricsContainerView.setCoverBitmap(bmp)
                 try {
-                    com.car.xiaoouscreen.XiaoOuApplication.rhythmEngine.onCoverLoaded(bmp)
+                    com.car.xiaoouscreen.XiaoOuApplication.rhythmEngine.onCoverLoaded(bmp, coverUrl)
                 } catch (_: Exception) {}
             }
         }
@@ -1044,21 +1092,13 @@ class CarSubscreenActivity : AppCompatActivity(),
                 lastCoverUrl = coverUrl
                 withContext(Dispatchers.Main) {
                     if (title == lastTrackTitle && artist == lastTrackArtist && coverUrl != null) {
-                        lyricsContainerView.setCoverUrl(coverUrl)
-                        weatherCanvasView.setAlbumCoverUrl(coverUrl, smooth = true)
-                        com.carlyrics.util.LyricsCacheManager.loadCoverBitmapScaled(this@CarSubscreenActivity, coverUrl, 320) { bmp: android.graphics.Bitmap? ->
-                            if (bmp != null) {
-                                lyricsContainerView.setCoverBitmap(bmp)
-                                try {
-                                    com.car.xiaoouscreen.XiaoOuApplication.rhythmEngine.onCoverLoaded(bmp)
-                                } catch (_: Exception) {}
-                            }
-                        }
+                        applySubscreenCoverUrl(coverUrl, smooth = true)
                     }
                 }
 
                 coroutineContext.ensureActive()
-                // 2. 歌词处理：优先使用原车酷狗/U盘离线自带歌词，次优请求第一顺位源 (primaryOnly)，重试耗尽后才走次选瀑布流
+                // 2. 歌词处理：优先使用原车酷狗/U盘离线自带歌词，次优请求第一顺位源 (primaryOnly)，无词直落次选瀑布流
+                var fetchedLyricsCoverUrl: String? = null
                 val lines = if (isNativeLyricsAvailable) {
                     currentMatchStatus = LyricsMatchStatus.MATCHED
                     currentTrack!!.nativeLyrics!!
@@ -1082,11 +1122,13 @@ class CarSubscreenActivity : AppCompatActivity(),
 
                     coroutineContext.ensureActive()
                     if (title != lastTrackTitle || artist != lastTrackArtist) return@launch
-                    val rawLines = primaryResult.getOrNull()?.lines?.filter { it.text.isNotBlank() } ?: emptyList()
+                    val primaryData = primaryResult.getOrNull()
+                    val rawLines = primaryData?.lines?.filter { it.text.isNotBlank() } ?: emptyList()
 
                     if (rawLines.isNotEmpty() && lyricsApi.isSubstantiveLyrics(rawLines)) {
                         currentMatchStatus = LyricsMatchStatus.MATCHED
                         pendingOfflineTrack = null
+                        fetchedLyricsCoverUrl = primaryData?.coverUrl
                         rawLines
                     } else {
                         // 第一顺位源未命中有效歌词
@@ -1096,7 +1138,8 @@ class CarSubscreenActivity : AppCompatActivity(),
                             pendingOfflineTrack = currentTrack
                         }
 
-                        if (primaryRetryCount < 2) {
+                        val shouldDelayRetry = primaryRetryCount < 2 && (isNetErr || (currentTrack?.duration ?: 0L) <= 15_000L)
+                        if (shouldDelayRetry) {
                             // 尚有重试配额，保持 RETRYABLE_PENDING 状态并安排退避重试
                             currentMatchStatus = LyricsMatchStatus.RETRYABLE_PENDING
                             withContext(Dispatchers.Main) {
@@ -1104,8 +1147,8 @@ class CarSubscreenActivity : AppCompatActivity(),
                             }
                             emptyList()
                         } else {
-                            // 第一顺位源 3 次机会已用尽，此时放行【次选瀑布流兜底】
-                            AppLogger.i(TAG, "⚠️ 第一顺位源 3 次重试均无词，放行次选瀑布流与官方级联兜底: $title - $artist")
+                            // 第一顺位源无词/非弱网未收录，立即放行次选瀑布流与官方级联兜底
+                            AppLogger.i(TAG, "⚠️ 第一顺位源无匹配，放行次选瀑布流与官方级联兜底: $title - $artist")
                             val fallbackResult = try {
                                 lyricsApi.fetchLyricsFallback(
                                     title = title,
@@ -1122,27 +1165,35 @@ class CarSubscreenActivity : AppCompatActivity(),
 
                             coroutineContext.ensureActive()
                             if (title != lastTrackTitle || artist != lastTrackArtist) return@launch
-                            val fallbackLines = fallbackResult.getOrNull()?.lines?.filter { it.text.isNotBlank() } ?: emptyList()
+                            val fallbackData = fallbackResult.getOrNull()
+                            val fallbackLines = fallbackData?.lines?.filter { it.text.isNotBlank() } ?: emptyList()
                             if (fallbackLines.isNotEmpty() && lyricsApi.isSubstantiveLyrics(fallbackLines)) {
                                 currentMatchStatus = LyricsMatchStatus.MATCHED
                                 pendingOfflineTrack = null
+                                fetchedLyricsCoverUrl = fallbackData?.coverUrl
                                 fallbackLines
                             } else {
                                 currentMatchStatus = LyricsMatchStatus.PERMANENT_NOT_FOUND
-                                val highlightLine = if (artist.isNotBlank() &&
-                                    !artist.equals("未知歌手", ignoreCase = true) &&
-                                    !artist.equals("Unknown", ignoreCase = true)
-                                ) {
-                                    if (title.contains(artist)) title else "$title - $artist"
-                                } else if (title.isNotBlank()) {
-                                    title
+                                val liveFallbackText = CarLyricsApplication.recognitionEngine.liveNotificationLyric.value
+                                    ?.text?.takeIf { it.isNotBlank() }
+                                if (liveFallbackText != null) {
+                                    buildLiveSingleLineLyrics(liveFallbackText)
                                 } else {
-                                    "未知曲目"
+                                    val highlightLine = if (artist.isNotBlank() &&
+                                        !artist.equals("未知歌手", ignoreCase = true) &&
+                                        !artist.equals("Unknown", ignoreCase = true)
+                                    ) {
+                                        if (title.contains(artist)) title else "$title - $artist"
+                                    } else if (title.isNotBlank()) {
+                                        title
+                                    } else {
+                                        "未知曲目"
+                                    }
+                                    listOf(
+                                        LyricLine(timestamp = 0L, text = highlightLine),
+                                        LyricLine(timestamp = 86_400_000L, text = "暂无未匹配到歌词")
+                                    )
                                 }
-                                listOf(
-                                    LyricLine(timestamp = 0L, text = highlightLine),
-                                    LyricLine(timestamp = 86_400_000L, text = "暂无未匹配到歌词")
-                                )
                             }
                         }
                     }
@@ -1157,6 +1208,9 @@ class CarSubscreenActivity : AppCompatActivity(),
 
                 withContext(Dispatchers.Main) {
                     if (title == lastTrackTitle && artist == lastTrackArtist) {
+                        if (coverUrl.isNullOrBlank() && !fetchedLyricsCoverUrl.isNullOrBlank()) {
+                            applySubscreenCoverUrl(fetchedLyricsCoverUrl, smooth = true)
+                        }
                         if (lines.isNotEmpty()) {
                             lyricsContainerView.setLyrics(lines)
                         }
@@ -1164,9 +1218,10 @@ class CarSubscreenActivity : AppCompatActivity(),
                             setTopMusicTrackInfo(title, artist, isPlaying = true)
                         }
                         val isLyricsMatched = lines.isNotEmpty() && lyricsApi.isSubstantiveLyrics(lines)
-                        if (!isLyricsMatched && PrefsManager.isShowDefaultClockWhenNoLyrics() && currentMatchStatus == LyricsMatchStatus.PERMANENT_NOT_FOUND) {
+                        val hasLiveFallback = !CarLyricsApplication.recognitionEngine.liveNotificationLyric.value?.text.isNullOrBlank()
+                        if (!isLyricsMatched && !hasLiveFallback && PrefsManager.isShowDefaultClockWhenNoLyrics() && currentMatchStatus == LyricsMatchStatus.PERMANENT_NOT_FOUND) {
                             switchToWeatherPage(smooth = true)
-                        } else if (PrefsManager.isStandaloneLyricsEnabled() && isMusicPlaying && isLyricsMatched) {
+                        } else if (PrefsManager.isStandaloneLyricsEnabled() && isMusicPlaying && (isLyricsMatched || hasLiveFallback)) {
                             switchToLyricsPage(smooth = true)
                         }
                     }
@@ -1468,10 +1523,12 @@ class CarSubscreenActivity : AppCompatActivity(),
         CarGearManager.getInstance(this).unregisterListener(this)
         CarGearManager.getInstance(this).unregisterDriveModeListener(this)
         CarGearManager.getInstance(this).unregisterBatteryInfoListener(batteryInfoListener)
+        CarGearManager.getInstance(this).unregisterTireInfoListener(tireInfoListener)
         CarGearManager.getInstance(this).unregisterOutsideTempListener(outsideTempListener)
         CarGearManager.getInstance(this).unregisterCabinTempListener(cabinTempListener)
         CarGearManager.getInstance(this).unregisterMotorPowerListener(motorPowerListener)
         CarGearManager.getInstance(this).unregisterRpmListener(rpmListener)
+        CarGearManager.getInstance(this).unregisterVehicleSpeedListener(speedListener)
         CarGearManager.getInstance(this).unregisterLaneChangeAlertListener(laneChangeAlertListener)
         CarGearManager.getInstance(this).unregisterTurnSignalListener(turnSignalListener)
         CarCallManager.getInstance(this).removeListener(callListener)
@@ -1481,6 +1538,13 @@ class CarSubscreenActivity : AppCompatActivity(),
         bottomLeftGearHudView.weatherLeftProvider = null
         weatherCanvasView.onSceneRenderUpdated = null
         lyricsContainerView.onBackgroundUpdated = null
+        weatherCanvasView.pauseAnimation()
+        weatherCanvasView.destroy()
+        lyricsContainerView.pause()
+        lyricsContainerView.destroy()
+        bottomLeftGearHudView.dismiss()
+        gearCubeView.dismiss()
+        driveModeView.dismiss()
         lyricsProgressJob?.cancel()
         lyricsFetchJob?.cancel()
         durationWaitJob?.cancel()

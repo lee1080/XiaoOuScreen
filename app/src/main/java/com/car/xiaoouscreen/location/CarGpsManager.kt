@@ -59,8 +59,10 @@ class CarGpsManager private constructor(context: Context) {
     @Volatile
     private var isListening: Boolean = false
 
+    private val gpsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     init {
-        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+        gpsScope.launch {
             try {
                 val providers = listOf(
                     LocationManager.GPS_PROVIDER,
@@ -188,33 +190,25 @@ class CarGpsManager private constructor(context: Context) {
                 callback(currentLatitude, currentLongitude)
             }
 
-            // 同时注册 GPS、NETWORK 与 PASSIVE 三通道监听，确保室内 WiFi、户外卫星及车机高德导航共享定位均可无缝捕获
+            // 以 PASSIVE_PROVIDER + 低频 NETWORK_PROVIDER (5min / 500m) 为常驻底层，
+            // 硬件 GPS_PROVIDER 仅单次探测冷启动/唤醒纠偏，拿到首次有效定位即停，杜绝 30s 周期常驻拉起 GNSS 芯片耗电
             if (locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
                 locationManager.requestLocationUpdates(
                     LocationManager.NETWORK_PROVIDER,
-                    30_000L,
-                    100f,
+                    5 * 60_000L,
+                    500f,
                     locationListener,
                     Looper.getMainLooper()
                 )
-                AppLogger.i(TAG, "✅ 已注册 NETWORK_PROVIDER 定位监听")
+                AppLogger.i(TAG, "✅ 已注册低频 NETWORK_PROVIDER 定位监听 (5min/500m)")
             }
 
-            if (locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
-                locationManager.requestLocationUpdates(
-                    LocationManager.GPS_PROVIDER,
-                    30_000L,
-                    100f,
-                    locationListener,
-                    Looper.getMainLooper()
-                )
-                AppLogger.i(TAG, "✅ 已注册 GPS_PROVIDER 定位监听")
-            }
+            requestSingleGpsFixIfAvailable()
 
             if (locationManager.isProviderEnabled(LocationManager.PASSIVE_PROVIDER)) {
                 locationManager.requestLocationUpdates(
                     LocationManager.PASSIVE_PROVIDER,
-                    30_000L,
+                    60_000L,
                     200f,
                     locationListener,
                     Looper.getMainLooper()
@@ -251,6 +245,39 @@ class CarGpsManager private constructor(context: Context) {
                 currentLongitude = best.longitude
                 saveLocation(best.latitude, best.longitude)
             }
+            requestSingleGpsFixIfAvailable()
+        } catch (_: Exception) {}
+    }
+
+    @SuppressLint("MissingPermission")
+    @Suppress("DEPRECATION")
+    private fun requestSingleGpsFixIfAvailable() {
+        try {
+            if (!locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) return
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                locationManager.getCurrentLocation(
+                    LocationManager.GPS_PROVIDER,
+                    null,
+                    appContext.mainExecutor
+                ) { loc ->
+                    if (loc != null) locationListener.onLocationChanged(loc)
+                }
+            } else {
+                locationManager.requestSingleUpdate(
+                    LocationManager.GPS_PROVIDER,
+                    object : LocationListener {
+                        override fun onLocationChanged(loc: Location) {
+                            locationListener.onLocationChanged(loc)
+                        }
+                        @Deprecated("Deprecated in Java")
+                        override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
+                        override fun onProviderEnabled(provider: String) {}
+                        override fun onProviderDisabled(provider: String) {}
+                    },
+                    Looper.getMainLooper()
+                )
+            }
+            AppLogger.d(TAG, "📍 已触发单次 GPS_PROVIDER 冷启动纠偏探测（拿到坐标后自动释放 GNSS）")
         } catch (_: Exception) {}
     }
 

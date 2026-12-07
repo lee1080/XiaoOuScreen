@@ -1,5 +1,6 @@
 package com.car.xiaoouscreen.ui.slot
 
+import android.content.Context
 import java.util.EnumMap
 
 /**
@@ -9,7 +10,10 @@ import java.util.EnumMap
  */
 object XiaoOuSlotRegistry {
 
-    fun createSlotRenderers(): Map<XiaoOuSlotType, XiaoOuSlotRenderer> {
+    fun createSlotRenderers(
+        context: Context,
+        onAsyncFrameReady: () -> Unit = {}
+    ): Map<XiaoOuSlotType, XiaoOuSlotRenderer> {
         val map = EnumMap<XiaoOuSlotType, XiaoOuSlotRenderer>(XiaoOuSlotType::class.java)
         map[XiaoOuSlotType.WEATHER] = WeatherSlotRenderer()
         map[XiaoOuSlotType.ALBUM_COVER] = AlbumCoverSlotRenderer()
@@ -17,6 +21,10 @@ object XiaoOuSlotRegistry {
         map[XiaoOuSlotType.G_FORCE] = GForceSlotRenderer()
         map[XiaoOuSlotType.MOTOR_POWER] = MotorPowerSlotRenderer()
         map[XiaoOuSlotType.RPM] = RpmSlotRenderer()
+        map[XiaoOuSlotType.SPEED] = SpeedSlotRenderer()
+        map[XiaoOuSlotType.TIRE_PRESSURE] = TirePressureSlotRenderer()
+        map[XiaoOuSlotType.CUTE_PET] = CutePetSlotRenderer(context, onAsyncFrameReady)
+        map[XiaoOuSlotType.CABIN_TEMP] = WeatherSlotRenderer()
         map[XiaoOuSlotType.NONE] = EmptySlotRenderer()
         return map
     }

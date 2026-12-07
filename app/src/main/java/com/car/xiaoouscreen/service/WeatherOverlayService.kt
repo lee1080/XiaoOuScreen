@@ -26,6 +26,7 @@ import com.car.xiaoouscreen.R
 import com.car.xiaoouscreen.car.AmbientLightManager
 import com.car.xiaoouscreen.car.CarCallManager
 import com.car.xiaoouscreen.car.CarGearManager
+import com.car.xiaoouscreen.car.TirePressureInfo
 import com.car.xiaoouscreen.data.OpenMeteoRepository
 import com.car.xiaoouscreen.data.QWeatherRepository
 import com.car.xiaoouscreen.domain.Intensity
@@ -114,6 +115,7 @@ class WeatherOverlayService : Service(), ThreeScreenClient.Callback {
     private var currentTrackSource: com.carlyrics.model.MusicSource = com.carlyrics.model.MusicSource.UNKNOWN
     private var isMusicPlaying = false
     private var isFallbackPending = false
+    private var isPauseConfirmed = false
     private val pauseDebounceHandler = Handler(Looper.getMainLooper())
     private var pendingPausedTrack: CurrentTrack? = null
 
@@ -125,8 +127,8 @@ class WeatherOverlayService : Service(), ThreeScreenClient.Callback {
      */
     private var btPauseConfirmedAtMs: Long = 0L
     private var btPauseConfirmedPos: Long = 0L
-    private val BT_OSCILLATION_SUPPRESS_MS = 1200L   // 确认暂停后 1.2s 抑制窗口
-    private val BT_OSCILLATION_POS_THRESHOLD_MS = 1500L  // 进度前进超过此值才认定为真实恢复
+    private val BT_OSCILLATION_SUPPRESS_MS = 1000L   // 确认暂停后 1.0s 抑制窗口（早于 1650ms 大时钟回退，防止边界闪退）
+    private val BT_OSCILLATION_POS_THRESHOLD_MS = 800L  // 进度实际前进超过 800ms 即认定为真实播放恢复
 
     // 智能退避与弱网自愈调度状态
     private var currentMatchStatus = LyricsMatchStatus.IDLE
@@ -141,6 +143,7 @@ class WeatherOverlayService : Service(), ThreeScreenClient.Callback {
         val pausedTrack = pendingPausedTrack ?: return@Runnable
         pendingPausedTrack = null
         if (isMusicPlaying) return@Runnable
+        isPauseConfirmed = true
 
         AppLogger.i(TAG, "⏸️ 音乐暂停已确认为真实暂停 (350ms防抖通过)，执行定格与 2s 回退大时钟倒计时 (pos=${pausedTrack.position})")
 
@@ -384,6 +387,14 @@ class WeatherOverlayService : Service(), ThreeScreenClient.Callback {
         }
     }
 
+    private val tireInfoListener = object : CarGearManager.TireInfoListener {
+        override fun onTireInfoChanged(info: TirePressureInfo) {
+            mainHandler.post {
+                overlayWindow?.setTireInfo(info)
+            }
+        }
+    }
+
     private val motorPowerListener = object : CarGearManager.MotorPowerListener {
         override fun onMotorPowerChanged(info: CarGearManager.MotorPowerInfo) {
             mainHandler.post {
@@ -396,6 +407,14 @@ class WeatherOverlayService : Service(), ThreeScreenClient.Callback {
         override fun onRpmChanged(info: CarGearManager.RpmInfo) {
             mainHandler.post {
                 overlayWindow?.setRpmInfo(info)
+            }
+        }
+    }
+
+    private val speedListener = object : CarGearManager.VehicleSpeedListener {
+        override fun onVehicleSpeedChanged(info: CarGearManager.VehicleSpeedInfo) {
+            mainHandler.post {
+                overlayWindow?.setVehicleSpeedInfo(info)
             }
         }
     }
@@ -414,6 +433,30 @@ class WeatherOverlayService : Service(), ThreeScreenClient.Callback {
                 overlayWindow?.setTurnSignalInfo(info)
             }
         }
+    }
+
+    private val vehicleModelListener = object : CarGearManager.VehicleModelTypeListener {
+        override fun onVehicleModelTypeChanged(profile: com.car.xiaoouscreen.car.VehicleModelProfile) {
+            mainHandler.post {
+                applyUpdatedSlotLayout(
+                    PrefsManager.getXiaoOuSlotA(),
+                    PrefsManager.getXiaoOuSlotC(),
+                    smooth = false
+                )
+            }
+        }
+    }
+
+    private fun applyUpdatedSlotLayout(slotAId: String?, slotCId: String?, smooth: Boolean = true) {
+        val modelType = CarGearManager.getInstance(this).getVehicleModelType()
+        val rawA = XiaoOuSlotType.fromId(slotAId, XiaoOuSlotType.WEATHER)
+        val rawC = XiaoOuSlotType.fromId(slotCId, XiaoOuSlotType.ALBUM_COVER)
+        val slotA = XiaoOuSlotType.fallbackIfUnsupported(rawA, modelType, rawC)
+        val slotC = XiaoOuSlotType.fallbackIfUnsupported(rawC, modelType, slotA)
+        PrefsManager.setXiaoOuSlotA(slotA.id)
+        PrefsManager.setXiaoOuSlotC(slotC.id)
+        overlayWindow?.updateSlotLayout(slotA, slotC, smooth = smooth)
+        updateMotorPowerPollingState()
     }
 
     private var wasCallActiveBefore = false
@@ -548,13 +591,8 @@ class WeatherOverlayService : Service(), ThreeScreenClient.Callback {
                 ACTION_UPDATE_SLOT_LAYOUT -> {
                     val slotAId = intent.getStringExtra(EXTRA_SLOT_A) ?: PrefsManager.getXiaoOuSlotA()
                     val slotCId = intent.getStringExtra(EXTRA_SLOT_C) ?: PrefsManager.getXiaoOuSlotC()
-                    val slotA = XiaoOuSlotType.fromId(slotAId, XiaoOuSlotType.WEATHER)
-                    val slotC = XiaoOuSlotType.fromId(slotCId, XiaoOuSlotType.ALBUM_COVER)
-                    Log.i(TAG, "📡 接收到小欧屏 A/C 分区布局更新指令: slotA=$slotA, slotC=$slotC")
-                    PrefsManager.setXiaoOuSlotA(slotA.id)
-                    PrefsManager.setXiaoOuSlotC(slotC.id)
-                    overlayWindow?.updateSlotLayout(slotA, slotC, smooth = true)
-                    updateMotorPowerPollingState()
+                    Log.i(TAG, "📡 接收到小欧屏 A/C 分区布局更新指令: slotA=$slotAId, slotC=$slotCId")
+                    applyUpdatedSlotLayout(slotAId, slotCId, smooth = true)
                 }
                 ACTION_CALL_EVENT -> {
                     val typeStr = intent.getStringExtra(EXTRA_CALL_TYPE) ?: "normal"
@@ -580,6 +618,7 @@ class WeatherOverlayService : Service(), ThreeScreenClient.Callback {
                     val cover = intent.getStringExtra(EXTRA_MUSIC_COVER)
                     val pkg = intent.getStringExtra("extra_music_package") ?: ""
                     val mediaId = intent.getStringExtra("extra_music_media_id") ?: ""
+                    com.car.xiaoouscreen.pet.CutePetSignalCoordinator.onSimulatedMusicPlayingChanged(playing, "OverlaySimulate")
                     onTrackStateChanged(CurrentTrack(title = title, artist = artist, isPlaying = playing, position = 15000L, duration = duration, nativeCoverUrl = cover, packageName = pkg, mediaId = mediaId))
                 }
                 ACTION_SIMULATE_BATTERY -> {
@@ -594,6 +633,9 @@ class WeatherOverlayService : Service(), ThreeScreenClient.Callback {
                     } else null
                     val low = intent.getBooleanExtra(EXTRA_BATTERY_LOW, false)
                     CarGearManager.getInstance(this@WeatherOverlayService).simulateBattery(voltage, soh, soc, low)
+                }
+                ACTION_SIMULATE_TIRE -> {
+                    com.car.xiaoouscreen.car.CarTireParser.dispatchSimulatedIntent(this@WeatherOverlayService, intent)
                 }
                 ACTION_SIMULATE_TEMPS -> {
                     val outT = if (intent.hasExtra(EXTRA_OUTSIDE_TEMP)) {
@@ -631,6 +673,17 @@ class WeatherOverlayService : Service(), ThreeScreenClient.Callback {
                     val resetPeaks = intent.getBooleanExtra(EXTRA_RPM_RESET_PEAKS, false)
                     CarGearManager.getInstance(this@WeatherOverlayService).simulateRpm(eng, mot, resetPeaks)
                 }
+                ACTION_SIMULATE_SPEED -> {
+                    val speed = intent.getFloatExtra("speed", 0f)
+                    val valid = intent.getBooleanExtra("valid", true)
+                    val gear = intent.getIntExtra("gear", -1).takeIf { it in 1..8 }
+                    val targetGear = intent.getIntExtra("target_gear", -1).takeIf { it in 1..8 } ?: 0
+                    CarGearManager.getInstance(this@WeatherOverlayService).simulateVehicleSpeed(speed, valid)
+                    if (gear != null) {
+                        CarGearManager.getInstance(this@WeatherOverlayService).simulateTcuGear(gear, targetGear)
+                    }
+                    Unit
+                }
                 ACTION_SIMULATE_LANE_CHANGE -> {
                     val left = intent.getIntExtra(EXTRA_LANE_LEFT_WARNING, 0)
                     val right = intent.getIntExtra(EXTRA_LANE_RIGHT_WARNING, 0)
@@ -643,6 +696,11 @@ class WeatherOverlayService : Service(), ThreeScreenClient.Callback {
                     val hazard = intent.getBooleanExtra(EXTRA_TURN_HAZARD, false)
                     val avmDir = intent.getIntExtra(EXTRA_TURN_AVM, 0)
                     CarGearManager.getInstance(this@WeatherOverlayService).simulateTurnSignal(left, right, hazard, avmDir)
+                }
+                ACTION_SIMULATE_VOICE_LISTEN -> {
+                    val listening = intent.getBooleanExtra(EXTRA_VOICE_LISTENING, true)
+                    AppLogger.i(TAG, "🎙️ 接收到模拟语音聆听指令: listening=$listening")
+                    com.car.xiaoouscreen.pet.CutePetSignalCoordinator.onVoiceListeningChanged(listening, "ADB")
                 }
                 ACTION_SIMULATE_PREEMPT -> {
                     val reason = intent.getStringExtra("reason") ?: "ADB模拟原车抢占"
@@ -671,13 +729,15 @@ class WeatherOverlayService : Service(), ThreeScreenClient.Callback {
                         CarGearManager.getInstance(this@WeatherOverlayService).refreshOutsideTempNow()
                         fusionEngine?.onDeviceWakeUp(action)
                     }
-                    CarGearManager.getInstance(this@WeatherOverlayService).refreshBatteryInfoNow()
-                    CarGearManager.getInstance(this@WeatherOverlayService).refreshCabinTempNow()
-                    if (isMotorPowerSlotConfigured()) {
-                        CarGearManager.getInstance(this@WeatherOverlayService).refreshMotorPowerNow()
+                    val gearMgr = CarGearManager.getInstance(this@WeatherOverlayService)
+                    gearMgr.refreshBatteryInfoNow()
+                    gearMgr.refreshTireInfoNow()
+                    gearMgr.refreshCabinTempNow()
+                    if (isMotorPowerSlotConfigured() && !gearMgr.isIceVehicle()) {
+                        gearMgr.refreshMotorPowerNow()
                     }
                     if (isRpmSlotConfigured()) {
-                        CarGearManager.getInstance(this@WeatherOverlayService).refreshRpmNow()
+                        gearMgr.refreshRpmNow()
                     }
                     if (isShowing()) {
                         startLyricsProgressTicker()
@@ -1023,10 +1083,13 @@ class WeatherOverlayService : Service(), ThreeScreenClient.Callback {
             registerOutsideTempListener(outsideTempListener)
             registerCabinTempListener(cabinTempListener)
             registerBatteryInfoListener(batteryInfoListener)
+            registerTireInfoListener(tireInfoListener)
             registerMotorPowerListener(motorPowerListener)
             registerRpmListener(rpmListener)
+            registerVehicleSpeedListener(speedListener)
             registerLaneChangeAlertListener(laneChangeAlertListener)
             registerTurnSignalListener(turnSignalListener)
+            registerVehicleModelTypeListener(vehicleModelListener)
             latestCarOutsideTempC = getCurrentOutsideTempC()
         }
 
@@ -1035,6 +1098,11 @@ class WeatherOverlayService : Service(), ThreeScreenClient.Callback {
             startListening()
             addListener(callListener)
         }
+
+        // 同步原车方向盘快捷键三方播放器兼容开关
+        try {
+            com.car.xiaoouscreen.car.SteeringWheelKeyManager.getInstance(this).syncEnabledState()
+        } catch (_: Exception) {}
 
         // 注册外部/ADB广播控制接收器 (支持 com.car.gear.SWITCH 等指令)
         val filter = IntentFilter().apply {
@@ -1060,12 +1128,15 @@ class WeatherOverlayService : Service(), ThreeScreenClient.Callback {
             addAction(ACTION_CALL_EVENT)
             addAction(ACTION_SIMULATE_MUSIC)
             addAction(ACTION_SIMULATE_BATTERY)
+            addAction(ACTION_SIMULATE_TIRE)
             addAction(ACTION_SIMULATE_TEMPS)
             addAction(ACTION_SIMULATE_GFORCE)
             addAction(ACTION_SIMULATE_MOTOR_POWER)
             addAction(ACTION_SIMULATE_RPM)
+            addAction(ACTION_SIMULATE_SPEED)
             addAction(ACTION_SIMULATE_LANE_CHANGE)
             addAction(ACTION_SIMULATE_TURN_SIGNAL)
+            addAction(ACTION_SIMULATE_VOICE_LISTEN)
             addAction(ACTION_CHECK_OCCLUSION)
             addAction(ACTION_SIMULATE_CLOUDEYE_EXIT)
             addAction(ACTION_SIMULATE_PREEMPT)
@@ -1212,13 +1283,8 @@ class WeatherOverlayService : Service(), ThreeScreenClient.Callback {
                 ACTION_UPDATE_SLOT_LAYOUT -> {
                     val slotAId = intent.getStringExtra(EXTRA_SLOT_A) ?: PrefsManager.getXiaoOuSlotA()
                     val slotCId = intent.getStringExtra(EXTRA_SLOT_C) ?: PrefsManager.getXiaoOuSlotC()
-                    val slotA = XiaoOuSlotType.fromId(slotAId, XiaoOuSlotType.WEATHER)
-                    val slotC = XiaoOuSlotType.fromId(slotCId, XiaoOuSlotType.ALBUM_COVER)
-                    Log.i(TAG, "📡 接收到小欧屏 A/C 分区布局更新指令: slotA=$slotA, slotC=$slotC")
-                    PrefsManager.setXiaoOuSlotA(slotA.id)
-                    PrefsManager.setXiaoOuSlotC(slotC.id)
-                    overlayWindow?.updateSlotLayout(slotA, slotC, smooth = true)
-                    updateMotorPowerPollingState()
+                    Log.i(TAG, "📡 接收到小欧屏 A/C 分区布局更新指令: slotA=$slotAId, slotC=$slotCId")
+                    applyUpdatedSlotLayout(slotAId, slotCId, smooth = true)
                 }
                 ACTION_CALL_EVENT -> {
                     val typeStr = intent.getStringExtra(EXTRA_CALL_TYPE) ?: "normal"
@@ -1252,6 +1318,7 @@ class WeatherOverlayService : Service(), ThreeScreenClient.Callback {
                     val cover = intent.getStringExtra(EXTRA_MUSIC_COVER)
                     val pkg = intent.getStringExtra("extra_music_package") ?: ""
                     val mediaId = intent.getStringExtra("extra_music_media_id") ?: ""
+                    com.car.xiaoouscreen.pet.CutePetSignalCoordinator.onSimulatedMusicPlayingChanged(playing, "OverlaySimulate")
                     onTrackStateChanged(CurrentTrack(title = title, artist = artist, isPlaying = playing, position = 15000L, duration = duration, nativeCoverUrl = cover, packageName = pkg, mediaId = mediaId))
                 }
                 ACTION_SIMULATE_BATTERY -> {
@@ -1266,6 +1333,9 @@ class WeatherOverlayService : Service(), ThreeScreenClient.Callback {
                     } else null
                     val low = intent.getBooleanExtra(EXTRA_BATTERY_LOW, false)
                     CarGearManager.getInstance(this@WeatherOverlayService).simulateBattery(voltage, soh, soc, low)
+                }
+                ACTION_SIMULATE_TIRE -> {
+                    com.car.xiaoouscreen.car.CarTireParser.dispatchSimulatedIntent(this@WeatherOverlayService, intent)
                 }
                 ACTION_SIMULATE_TEMPS -> {
                     val outT = if (intent.hasExtra(EXTRA_OUTSIDE_TEMP)) {
@@ -1303,6 +1373,17 @@ class WeatherOverlayService : Service(), ThreeScreenClient.Callback {
                     val resetPeaks = intent.getBooleanExtra(EXTRA_RPM_RESET_PEAKS, false)
                     CarGearManager.getInstance(this@WeatherOverlayService).simulateRpm(eng, mot, resetPeaks)
                 }
+                ACTION_SIMULATE_SPEED -> {
+                    val speed = intent.getFloatExtra("speed", 0f)
+                    val valid = intent.getBooleanExtra("valid", true)
+                    val gear = intent.getIntExtra("gear", -1).takeIf { it in 1..8 }
+                    val targetGear = intent.getIntExtra("target_gear", -1).takeIf { it in 1..8 } ?: 0
+                    CarGearManager.getInstance(this@WeatherOverlayService).simulateVehicleSpeed(speed, valid)
+                    if (gear != null) {
+                        CarGearManager.getInstance(this@WeatherOverlayService).simulateTcuGear(gear, targetGear)
+                    }
+                    Unit
+                }
                 ACTION_SIMULATE_LANE_CHANGE -> {
                     val left = intent.getIntExtra(EXTRA_LANE_LEFT_WARNING, 0)
                     val right = intent.getIntExtra(EXTRA_LANE_RIGHT_WARNING, 0)
@@ -1315,6 +1396,11 @@ class WeatherOverlayService : Service(), ThreeScreenClient.Callback {
                     val hazard = intent.getBooleanExtra(EXTRA_TURN_HAZARD, false)
                     val avmDir = intent.getIntExtra(EXTRA_TURN_AVM, 0)
                     CarGearManager.getInstance(this@WeatherOverlayService).simulateTurnSignal(left, right, hazard, avmDir)
+                }
+                ACTION_SIMULATE_VOICE_LISTEN -> {
+                    val listening = intent.getBooleanExtra(EXTRA_VOICE_LISTENING, true)
+                    AppLogger.i(TAG, "🎙️ 接收到模拟语音聆听指令: listening=$listening")
+                    com.car.xiaoouscreen.pet.CutePetSignalCoordinator.onVoiceListeningChanged(listening, "ADB")
                 }
                 ACTION_SIMULATE_PREEMPT -> {
                     val reason = intent.getStringExtra("reason") ?: "ADB模拟原车抢占"
@@ -1429,13 +1515,15 @@ class WeatherOverlayService : Service(), ThreeScreenClient.Callback {
         val gearMgr = CarGearManager.getInstance(this)
         overlayWindow?.syncGearSilently(gearMgr.getCurrentGear())
         overlayWindow?.setBatteryInfo(gearMgr.getCurrentBatteryInfo())
+        overlayWindow?.setTireInfo(gearMgr.getCurrentTireInfo())
         overlayWindow?.setCarOutsideTempC(gearMgr.getCurrentOutsideTempC())
         overlayWindow?.setCarCabinTempC(gearMgr.getCurrentCabinTempC())
         overlayWindow?.setMotorPowerInfo(gearMgr.getCurrentMotorPowerInfo())
         overlayWindow?.setRpmInfo(gearMgr.getCurrentRpmInfo())
         gearMgr.refreshBatteryInfoNow()
+        gearMgr.refreshTireInfoNow()
         gearMgr.refreshCabinTempNow()
-        if (isMotorPowerSlotConfigured()) {
+        if (isMotorPowerSlotConfigured() && !gearMgr.isIceVehicle()) {
             gearMgr.refreshMotorPowerNow()
         }
         if (isRpmSlotConfigured()) {
@@ -1517,19 +1605,22 @@ class WeatherOverlayService : Service(), ThreeScreenClient.Callback {
     }
 
     private fun updateMotorPowerPollingState() {
-        val shouldPoll = isShowing() && (isMotorPowerSlotConfigured() || isRpmSlotConfigured())
+        val gearMgr = CarGearManager.getInstance(this)
+        val needMotorPowerPoll = isMotorPowerSlotConfigured() && !gearMgr.isIceVehicle()
+        val needRpmPoll = isRpmSlotConfigured()
+        val shouldPoll = isShowing() && (needMotorPowerPoll || needRpmPoll)
         if (!shouldPoll) {
             motorPowerPollJob?.cancel()
             motorPowerPollJob = null
             return
         }
         if (motorPowerPollJob?.isActive == true) return
-        // 对齐原厂 B561_NewEnergy / B561_Dashboard：仅在展示电机功率或实时转速模块且连上实车时 1s 轻量补读一次
+        // 对齐原厂 B561_NewEnergy / B561_Dashboard：仅在展示电机功率(非纯油车)或实时转速模块且连上实车时 1s 轻量补读一次
         motorPowerPollJob = serviceScope.launch {
             while (isActive) {
                 val mgr = CarGearManager.getInstance(this@WeatherOverlayService)
                 if (isShowing() && mgr.isConnectedToCar()) {
-                    if (isMotorPowerSlotConfigured()) mgr.refreshMotorPowerNow()
+                    if (isMotorPowerSlotConfigured() && !mgr.isIceVehicle()) mgr.refreshMotorPowerNow()
                     if (isRpmSlotConfigured()) mgr.refreshRpmNow()
                 }
                 delay(1_000L)
@@ -1605,16 +1696,26 @@ class WeatherOverlayService : Service(), ThreeScreenClient.Callback {
                 // Bug1修复：切歌时同步清除 BT 振荡抑制状态，避免新歌被旧抑制窗口误拦截
                 btPauseConfirmedAtMs = 0L
                 btPauseConfirmedPos = 0L
+                isPauseConfirmed = false
 
-                // 核心修复：切歌瞬间立即清空旧歌词并同步新歌信息，彻底杜绝上一首歌词残留
+                // 核心修复：切歌瞬间立即清空旧歌词并同步新歌信息，彻底杜绝上一首歌词残留；
+                // 若新曲目已自带有效原生封面，则直接上屏并触发取色，无需苦等在线歌词检索完成
+                val earlyNativeCover = track?.nativeCoverUrl?.takeIf {
+                    it.isNotBlank() && LyricsApiManager.isUsableAlbumCoverUrl(it)
+                }
                 mainHandler.post {
                     overlayWindow?.setLyricsTrackInfo(title, artist)
                     overlayWindow?.setLyricsLines(emptyList())
                     overlayWindow?.setCanvasLyrics(emptyList())
-                    overlayWindow?.setLyricsCoverUrl("")
+                    if (earlyNativeCover == null) {
+                        overlayWindow?.setLyricsCoverUrl("")
+                    }
                     if (isMusicPlaying || track?.isPlaying == true) {
                         overlayWindow?.setTopMusicTrackInfo(title, artist, isPlaying = true)
                     }
+                }
+                if (earlyNativeCover != null) {
+                    applyOverlayCoverUrl(earlyNativeCover)
                 }
 
                 if (!track?.nativeLyrics.isNullOrEmpty()) {
@@ -1709,6 +1810,7 @@ class WeatherOverlayService : Service(), ThreeScreenClient.Callback {
 
         if (track == null || track.title.isBlank() || MusicRecognitionEngine.isInvalidPlaceholderTrack(track.title, track.artist)) {
             isMusicPlaying = false
+            isPauseConfirmed = false
             lyricsProgressJob?.cancel()
             lyricsProgressJob = null
             lastPositionNanos = 0L
@@ -1749,23 +1851,24 @@ class WeatherOverlayService : Service(), ThreeScreenClient.Callback {
             overlayWindow?.updateLyricsProgress(track.position)
             overlayWindow?.updateCanvasLyricsProgress(track.position)
 
-            if (isTrackChanged || pendingPausedTrack == null) {
+            if (isTrackChanged || (!isPauseConfirmed && pendingPausedTrack == null)) {
                 // 切歌到尚未起播的新歌或首次收到暂停：重新计算完整 2 秒缓冲宽限（350ms防抖 + 1650ms回退）
                 if (isTrackChanged && isFallbackPending) {
                     fallbackHandler.removeCallbacks(fallbackToWeatherRunnable)
                     isFallbackPending = false
                 }
+                isPauseConfirmed = false
                 pendingPausedTrack = track
                 pauseDebounceHandler.removeCallbacks(pauseDebounceRunnable)
                 pauseDebounceHandler.postDelayed(pauseDebounceRunnable, 350L)
-            } else {
+            } else if (!isPauseConfirmed) {
                 pendingPausedTrack = track
             }
             return
         }
 
         // 此时处于 PLAYING 状态
-        val isFirstPlayInSession = !wasMusicPlaying && pendingPausedTrack == null
+        val isFirstPlayInSession = !wasMusicPlaying && pendingPausedTrack == null && !isPauseConfirmed
         val wasResumedFromPause = !isMusicPlaying && wasMusicPlaying
 
         // Bug1修复：蓝牙振荡抑制
@@ -1789,6 +1892,7 @@ class WeatherOverlayService : Service(), ThreeScreenClient.Callback {
         // 立即取消暂停防抖，平稳恢复播放
         pauseDebounceHandler.removeCallbacks(pauseDebounceRunnable)
         pendingPausedTrack = null
+        isPauseConfirmed = false
 
         isMusicPlaying = true
         wasMusicPlaying = true
@@ -1889,12 +1993,18 @@ class WeatherOverlayService : Service(), ThreeScreenClient.Callback {
     private fun applyOverlayCoverUrl(coverUrl: String) {
         lastCoverUrl = coverUrl
         mainHandler.post {
-            overlayWindow?.setLyricsCoverUrl(coverUrl)
+            if (lastCoverUrl == coverUrl) {
+                overlayWindow?.setLyricsCoverUrl(coverUrl)
+            }
         }
+        syncOverlayCoverBitmapToRhythm(coverUrl)
+    }
+
+    private fun syncOverlayCoverBitmapToRhythm(coverUrl: String) {
         com.carlyrics.util.LyricsCacheManager.loadCoverBitmapScaled(this@WeatherOverlayService, coverUrl, 320) { bmp: android.graphics.Bitmap? ->
-            if (bmp != null) {
+            if (bmp != null && lastCoverUrl == coverUrl) {
                 try {
-                    com.car.xiaoouscreen.XiaoOuApplication.rhythmEngine.onCoverLoaded(bmp)
+                    com.car.xiaoouscreen.XiaoOuApplication.rhythmEngine.onCoverLoaded(bmp, coverUrl)
                 } catch (_: Exception) {}
             }
         }
@@ -1949,6 +2059,11 @@ class WeatherOverlayService : Service(), ThreeScreenClient.Callback {
                     return@launch
                 }
 
+                val isNativeCoverAvailable = currentTrack != null &&
+                        currentTrack.title.equals(title, ignoreCase = true) &&
+                        !currentTrack.nativeCoverUrl.isNullOrBlank() &&
+                        LyricsApiManager.isUsableAlbumCoverUrl(currentTrack.nativeCoverUrl)
+
                 // 1. 获取歌词内容：优先使用原车酷狗/U盘离线自带歌词，次优请求第一顺位源 (primaryOnly)，重试耗尽后才走次选瀑布流
                 var fetchedCoverUrl: String? = null
                 val lines = if (isNativeLyricsAvailable) {
@@ -1963,7 +2078,8 @@ class WeatherOverlayService : Service(), ThreeScreenClient.Callback {
                             duration = currentTrack?.duration ?: 0L,
                             mediaId = currentTrack?.mediaId,
                             packageName = currentTrack?.packageName ?: "",
-                            primaryOnly = true
+                            primaryOnly = true,
+                            skipCoverLookup = isNativeCoverAvailable
                         )
                     } catch (ce: CancellationException) {
                         throw ce
@@ -1989,21 +2105,28 @@ class WeatherOverlayService : Service(), ThreeScreenClient.Callback {
                             pendingOfflineTrack = currentTrack
                         }
 
-                        if (primaryRetryCount < 2) {
+                        // 若非弱网异常且时长已就绪，说明第一顺位源本身曲库无版权/未收录，直接放行次选瀑布流（QQ/酷狗），不再苦等 8s
+                        val shouldDelayRetry = primaryRetryCount < 2 && (isNetErr || (currentTrack?.duration ?: 0L) <= 15_000L)
+                        if (shouldDelayRetry) {
                             currentMatchStatus = LyricsMatchStatus.RETRYABLE_PENDING
                             withContext(Dispatchers.Main) {
                                 currentTrack?.let { schedulePrimaryRetry(it) }
                             }
                             emptyList()
                         } else {
-                            AppLogger.i(TAG, "⚠️ 第一顺位源 3 次重试均无词，放行次选瀑布流与官方级联兜底: $trackKey")
+                            if (primaryRetryCount > 0) {
+                                AppLogger.i(TAG, "⚠️ 第一顺位源重试 ${primaryRetryCount} 次均无词，放行次选瀑布流与官方级联兜底: $trackKey")
+                            } else {
+                                AppLogger.i(TAG, "⚠️ 第一顺位源未匹配到歌词，放行次选瀑布流与官方级联兜底: $trackKey")
+                            }
                             val fallbackResult = try {
                                 lyricsApi.fetchLyricsFallback(
                                     title = title,
                                     artist = artist,
                                     duration = currentTrack?.duration ?: 0L,
                                     mediaId = currentTrack?.mediaId,
-                                    packageName = currentTrack?.packageName ?: ""
+                                    packageName = currentTrack?.packageName ?: "",
+                                    skipCoverLookup = isNativeCoverAvailable
                                 )
                             } catch (ce: CancellationException) {
                                 throw ce
@@ -2055,13 +2178,12 @@ class WeatherOverlayService : Service(), ThreeScreenClient.Callback {
 
                 // 2. 封面处理：优先使用原车/U盘本地提取封面，次优复用歌词返回的 coverUrl，若无则在线补拉封面
                 coroutineContext.ensureActive()
-                val isNativeCoverAvailable = currentTrack != null &&
-                        currentTrack.title.equals(title, ignoreCase = true) &&
-                        !currentTrack.nativeCoverUrl.isNullOrBlank()
-
                 val coverUrl = if (isNativeCoverAvailable) {
-                    AppLogger.i(TAG, "优先采用原车/U盘原生封面: $trackKey (${currentTrack!!.nativeCoverUrl})")
-                    currentTrack.nativeCoverUrl
+                    val nativeUrl = currentTrack!!.nativeCoverUrl!!
+                    if (lastCoverUrl != nativeUrl) {
+                        AppLogger.i(TAG, "优先采用原车/U盘原生封面: $trackKey ($nativeUrl)")
+                    }
+                    nativeUrl
                 } else {
                     fetchedCoverUrl ?: try {
                         lyricsApi.fetchCover(title, artist, currentTrack?.packageName)
@@ -2075,6 +2197,7 @@ class WeatherOverlayService : Service(), ThreeScreenClient.Callback {
                     Log.d(TAG, "已切换新歌曲，丢弃过时封面结果: $trackKey (当前正在获取: $inFlightFetchTrackKey)")
                     return@launch
                 }
+                val coverChanged = (coverUrl != null && lastCoverUrl != coverUrl)
                 lastCoverUrl = coverUrl
 
                 withContext(Dispatchers.Main) {
@@ -2082,15 +2205,9 @@ class WeatherOverlayService : Service(), ThreeScreenClient.Callback {
                     if (inFlightFetchTrackKey != trackKey && inFlightFetchTrackKey != null) {
                         return@withContext
                     }
-                    if (coverUrl != null) {
+                    if (coverUrl != null && coverChanged) {
                         overlayWindow?.setLyricsCoverUrl(coverUrl)
-                        com.carlyrics.util.LyricsCacheManager.loadCoverBitmapScaled(this@WeatherOverlayService, coverUrl, 320) { bmp: android.graphics.Bitmap? ->
-                            if (bmp != null) {
-                                try {
-                                    com.car.xiaoouscreen.XiaoOuApplication.rhythmEngine.onCoverLoaded(bmp)
-                                } catch (_: Exception) {}
-                            }
-                        }
+                        syncOverlayCoverBitmapToRhythm(coverUrl)
                     }
                     overlayWindow?.setLyricsLines(lines)
                     overlayWindow?.setCanvasLyrics(lines)
@@ -2242,6 +2359,7 @@ class WeatherOverlayService : Service(), ThreeScreenClient.Callback {
             w.updateLyricsScale(PrefsManager.getDpiScale())
             w.updateLyricsInfoFontScale(PrefsManager.getInfoFontScale())
             w.updateLyricsOffsetMs(PrefsManager.lyricsOffsetMs)
+            w.refreshLyricsLanguageMode()
         }
         // 同时发送全局广播，让处于副屏预览的 CarSubscreenActivity 也同步更新！
         sendBroadcast(Intent(ACTION_UPDATE_LYRICS_SETTINGS).apply {
@@ -2367,6 +2485,9 @@ class WeatherOverlayService : Service(), ThreeScreenClient.Callback {
 
     override fun onShowRequest(type: String) {
         AppLogger.i(TAG, "三屏调度收到 onShowRequest: type=$type")
+        if (type.contains(ThreeScreenClient.VIEW_VOICE_TTS, ignoreCase = true)) {
+            com.car.xiaoouscreen.pet.CutePetSignalCoordinator.onVoiceListeningChanged(true, "ThreeScreen:$type")
+        }
         if (type == ThreeScreenClient.SOURCE_FITNESS) {
             if (!PrefsManager.getOverlayVisible()) {
                 Log.d(TAG, "三屏调度收到 onShowRequest，但用户已关闭投屏，忽略唤醒")
@@ -2407,6 +2528,9 @@ class WeatherOverlayService : Service(), ThreeScreenClient.Callback {
 
     override fun onHideRequest(type: String) {
         AppLogger.d(TAG, "三屏调度收到 onHideRequest: type=$type")
+        if (type.contains(ThreeScreenClient.VIEW_VOICE_TTS, ignoreCase = true)) {
+            com.car.xiaoouscreen.pet.CutePetSignalCoordinator.onVoiceListeningChanged(false, "ThreeScreen:$type")
+        }
         if (isShowing() && currentMode == WeatherOverlayWindow.Mode.FITNESS) {
             val client = threeScreenClient
             if (client?.isCloudEyeView(type) == true) {
@@ -2466,7 +2590,11 @@ class WeatherOverlayService : Service(), ThreeScreenClient.Callback {
             reason.contains("电话挂断") || reason.contains("手动") || reason.contains("唤醒") ||
             reason.contains("ADB") || reason.contains("广播")
 
-        val needRecover = isMedia || isCloudEyeRecovery || isWheelRecovery || isGenericRecovery
+        // 若当前三屏处于非媒体的常驻视图（如 NEBULAR_COMPASS）且我方副屏窗口已在焦点顶层，无需无谓销毁重建 Presentation
+        val alreadyFocusedOnIdleView = !isMedia && !isCloudEyeRecovery && !isWheelRecovery &&
+            (overlayWindow?.isWindowFocused() == true) && !client.isOccludingView(currentView)
+
+        val needRecover = (isMedia || isCloudEyeRecovery || isWheelRecovery || isGenericRecovery) && !alreadyFocusedOnIdleView
 
         if (needRecover) {
             AppLogger.w(TAG, "🚨 [遮挡自检·$reason] 判定需要执行小欧屏登顶接管 (前台视图: $currentView, isMedia: $isMedia)！")
@@ -2545,10 +2673,13 @@ class WeatherOverlayService : Service(), ThreeScreenClient.Callback {
         CarGearManager.getInstance(this).unregisterOutsideTempListener(outsideTempListener)
         CarGearManager.getInstance(this).unregisterCabinTempListener(cabinTempListener)
         CarGearManager.getInstance(this).unregisterBatteryInfoListener(batteryInfoListener)
+        CarGearManager.getInstance(this).unregisterTireInfoListener(tireInfoListener)
         CarGearManager.getInstance(this).unregisterMotorPowerListener(motorPowerListener)
         CarGearManager.getInstance(this).unregisterRpmListener(rpmListener)
+        CarGearManager.getInstance(this).unregisterVehicleSpeedListener(speedListener)
         CarGearManager.getInstance(this).unregisterLaneChangeAlertListener(laneChangeAlertListener)
         CarGearManager.getInstance(this).unregisterTurnSignalListener(turnSignalListener)
+        CarGearManager.getInstance(this).unregisterVehicleModelTypeListener(vehicleModelListener)
         stopBatteryPollingLoop()
         CarGearManager.getInstance(this).release()
         CarCallManager.getInstance(this).removeListener(callListener)
@@ -2658,12 +2789,16 @@ class WeatherOverlayService : Service(), ThreeScreenClient.Callback {
         const val ACTION_CALL_EVENT = "com.car.xiaoouscreen.CALL_EVENT"
         const val ACTION_SIMULATE_MUSIC = "com.car.xiaoouscreen.SIMULATE_MUSIC"
         const val ACTION_SIMULATE_BATTERY = "com.car.xiaoouscreen.SIMULATE_BATTERY"
+        const val ACTION_SIMULATE_TIRE = "com.car.xiaoouscreen.SIMULATE_TIRE"
         const val ACTION_SIMULATE_TEMPS = "com.car.xiaoouscreen.SIMULATE_TEMPS"
         const val ACTION_SIMULATE_GFORCE = "com.car.xiaoouscreen.SIMULATE_GFORCE"
         const val ACTION_SIMULATE_MOTOR_POWER = "com.car.xiaoouscreen.SIMULATE_MOTOR_POWER"
         const val ACTION_SIMULATE_RPM = "com.car.xiaoouscreen.SIMULATE_RPM"
+        const val ACTION_SIMULATE_SPEED = "com.car.xiaoouscreen.SIMULATE_SPEED"
         const val ACTION_SIMULATE_LANE_CHANGE = "com.car.xiaoouscreen.SIMULATE_LANE_CHANGE"
         const val ACTION_SIMULATE_TURN_SIGNAL = "com.car.xiaoouscreen.SIMULATE_TURN_SIGNAL"
+        const val ACTION_SIMULATE_VOICE_LISTEN = "com.car.xiaoouscreen.SIMULATE_VOICE_LISTEN"
+        const val EXTRA_VOICE_LISTENING = "extra_listening"
         const val ACTION_CHECK_OCCLUSION = "com.car.xiaoouscreen.CHECK_OCCLUSION"
         const val ACTION_SIMULATE_CLOUDEYE_EXIT = "com.car.xiaoouscreen.SIMULATE_CLOUDEYE_EXIT"
         const val ACTION_SIMULATE_PREEMPT = "com.car.xiaoouscreen.action.SIMULATE_PREEMPT"

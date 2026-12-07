@@ -50,13 +50,13 @@ object NotificationLyricsSniffer {
     /** 歌词时间戳格式正则 (如 [01:23.45] 或 <0,500>) */
     private val LYRIC_TIMESTAMP_REGEX = Pattern.compile("(\\[\\d{1,3}:\\d{1,2}|<\\d+,\\d+>)")
 
-    /** 车规级节流与 PackageContext 缓存：消除每秒重复 createPackageContext 与高频 View 树动态展开引起的 GC 掉帧 */
-    private val packageContextCache = java.util.concurrent.ConcurrentHashMap<String, Context>()
+    /** 车规级节流与 PackageContext 有界 LRU 缓存：消除每秒重复 createPackageContext 与高频 View 树动态展开引起的 GC 掉帧 */
+    private val packageContextCache = android.util.LruCache<String, Context>(4)
     private val lastRemoteViewParseTime = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private const val REMOTE_VIEW_PARSE_INTERVAL_MS = 350L
 
     fun clearPackageContextCache() {
-        packageContextCache.clear()
+        packageContextCache.evictAll()
         lastRemoteViewParseTime.clear()
     }
 
@@ -227,15 +227,10 @@ object NotificationLyricsSniffer {
         try {
             // 复用目标应用 PackageContext 缓存，杜绝每次通知到达重复 createPackageContext
             val appContext = context.applicationContext ?: context
-            if (packageContextCache.size >= 3 && !packageContextCache.containsKey(pkg)) {
-                packageContextCache.clear()
-            }
-            val targetContext = packageContextCache.getOrPut(pkg) {
-                appContext.createPackageContext(
-                    pkg,
-                    Context.CONTEXT_RESTRICTED or Context.CONTEXT_IGNORE_SECURITY
-                )
-            }
+            val targetContext = packageContextCache.get(pkg) ?: appContext.createPackageContext(
+                pkg,
+                Context.CONTEXT_RESTRICTED or Context.CONTEXT_IGNORE_SECURITY
+            ).also { packageContextCache.put(pkg, it) }
             container = FrameLayout(targetContext)
             // 内存中实例化 RemoteViews 结构树
             val renderedView = remoteViews.apply(targetContext, container)

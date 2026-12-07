@@ -40,6 +40,8 @@ import com.car.xiaoouscreen.R
 import com.car.xiaoouscreen.car.CarCallManager
 import com.car.xiaoouscreen.car.CarGForceManager
 import com.car.xiaoouscreen.car.CarGearManager
+import com.car.xiaoouscreen.car.TirePressureInfo
+import com.car.xiaoouscreen.ui.slot.TirePressureSlotRenderer
 import com.car.xiaoouscreen.util.SharedHmiAssetManager
 import com.car.xiaoouscreen.domain.Intensity
 import com.car.xiaoouscreen.domain.TimeOfDay
@@ -275,8 +277,10 @@ class CarWeatherCanvasView @JvmOverloads constructor(
     // ==========================================
     // 小欧屏 A / C 可插拔分区渲染引擎 (零 GC 预分配)
     // ==========================================
-    private val slotRenderersA: Map<XiaoOuSlotType, XiaoOuSlotRenderer> = XiaoOuSlotRegistry.createSlotRenderers()
-    private val slotRenderersC: Map<XiaoOuSlotType, XiaoOuSlotRenderer> = XiaoOuSlotRegistry.createSlotRenderers()
+    private val slotRenderersA: Map<XiaoOuSlotType, XiaoOuSlotRenderer> =
+        XiaoOuSlotRegistry.createSlotRenderers(context) { invalidateFg() }
+    private val slotRenderersC: Map<XiaoOuSlotType, XiaoOuSlotRenderer> =
+        XiaoOuSlotRegistry.createSlotRenderers(context) { invalidateFg() }
     private val slotRenderContext = XiaoOuSlotRenderContext()
 
     private var slotAType: XiaoOuSlotType = XiaoOuSlotType.WEATHER
@@ -321,8 +325,26 @@ class CarWeatherCanvasView @JvmOverloads constructor(
     private var rpmInfo: CarGearManager.RpmInfo = CarGearManager.RpmInfo()
     private var lastRpmUpdateMs: Long = 0L
 
+    // 实时车速与变速箱在档总线状态
+    private var vehicleSpeedInfo: CarGearManager.VehicleSpeedInfo = CarGearManager.getInstance(context).getCurrentVehicleSpeedInfo()
+    private var lastSpeedUpdateMs: Long = 0L
+
     // 实车档位状态（用于功率表判断停车/驻车态）
     private var currentGear: String = CarGearManager.getInstance(context).getCurrentGear()
+
+    // 四轮实时胎压 / 胎温总线状态与 30 秒交替轮显调度锚点
+    private var tireInfo: TirePressureInfo = CarGearManager.getInstance(context).getCurrentTireInfo()
+    private var tireAnchorMsA: Long = -1L
+    private var tireAnchorMsC: Long = -1L
+    private var lastDrawnTirePhaseA: Long = -1L
+    private var lastDrawnTirePhaseC: Long = -1L
+    private val tireSwapWakeRunnable = Runnable {
+        if (!isAttachedToWindow || isPausedManually) return@Runnable
+        if (isTireSlotActive()) {
+            wakeUpAnimation()
+            scheduleNextTireSwapWake(SystemClock.uptimeMillis())
+        }
+    }
 
     private fun isMotorPowerSlotActive(): Boolean {
         val activeInA = (slotAType == XiaoOuSlotType.MOTOR_POWER) || (slotATransitionProgress < 0.999f && prevSlotAType == XiaoOuSlotType.MOTOR_POWER)
@@ -335,6 +357,13 @@ class CarWeatherCanvasView @JvmOverloads constructor(
         val activeInA = (slotAType == XiaoOuSlotType.RPM) || (slotATransitionProgress < 0.999f && prevSlotAType == XiaoOuSlotType.RPM)
         val cVisible = !xiaoOuAvoidanceEnabled || slotCVisibilityProgress > 0.005f
         val activeInC = cVisible && ((slotCType == XiaoOuSlotType.RPM) || (slotCTransitionProgress < 0.999f && prevSlotCType == XiaoOuSlotType.RPM))
+        return activeInA || activeInC
+    }
+
+    private fun isSpeedSlotActive(): Boolean {
+        val activeInA = (slotAType == XiaoOuSlotType.SPEED) || (slotATransitionProgress < 0.999f && prevSlotAType == XiaoOuSlotType.SPEED)
+        val cVisible = !xiaoOuAvoidanceEnabled || slotCVisibilityProgress > 0.005f
+        val activeInC = cVisible && ((slotCType == XiaoOuSlotType.SPEED) || (slotCTransitionProgress < 0.999f && prevSlotCType == XiaoOuSlotType.SPEED))
         return activeInA || activeInC
     }
 
@@ -353,6 +382,89 @@ class CarWeatherCanvasView @JvmOverloads constructor(
         val cVisible = !xiaoOuAvoidanceEnabled || slotCVisibilityProgress > 0.005f
         val activeInC = cVisible && ((slotCType == XiaoOuSlotType.G_FORCE) || (slotCTransitionProgress < 0.999f && prevSlotCType == XiaoOuSlotType.G_FORCE))
         return activeInA || activeInC
+    }
+
+    private fun isCutePetSlotActiveInA(): Boolean {
+        return (slotAType == XiaoOuSlotType.CUTE_PET) ||
+            (slotATransitionProgress < 0.999f && prevSlotAType == XiaoOuSlotType.CUTE_PET)
+    }
+
+    private fun isCutePetSlotActiveInC(): Boolean {
+        val cVisible = !xiaoOuAvoidanceEnabled || slotCVisibilityProgress > 0.005f
+        return cVisible && ((slotCType == XiaoOuSlotType.CUTE_PET) ||
+            (slotCTransitionProgress < 0.999f && prevSlotCType == XiaoOuSlotType.CUTE_PET))
+    }
+
+    private fun isTireSlotActiveInA(): Boolean {
+        return (slotAType == XiaoOuSlotType.TIRE_PRESSURE) ||
+            (slotATransitionProgress < 0.999f && prevSlotAType == XiaoOuSlotType.TIRE_PRESSURE)
+    }
+
+    private fun isTireSlotActiveInC(): Boolean {
+        val cVisible = !xiaoOuAvoidanceEnabled || slotCVisibilityProgress > 0.005f
+        return cVisible && ((slotCType == XiaoOuSlotType.TIRE_PRESSURE) ||
+            (slotCTransitionProgress < 0.999f && prevSlotCType == XiaoOuSlotType.TIRE_PRESSURE))
+    }
+
+    private fun isTireSlotActive(): Boolean = isTireSlotActiveInA() || isTireSlotActiveInC()
+
+    private fun isTireSwapTransitionActiveFor(active: Boolean, anchorMs: Long, lastDrawnPhase: Long, nowMs: Long): Boolean {
+        if (!active || anchorMs < 0L) return false
+        val elapsed = (nowMs - anchorMs).coerceAtLeast(0L)
+        val phase = elapsed / TirePressureSlotRenderer.SWAP_INTERVAL_MS
+        if (phase != lastDrawnPhase) return true
+        val inPhase = elapsed % TirePressureSlotRenderer.SWAP_INTERVAL_MS
+        return phase > 0L && inPhase < 550L
+    }
+
+    private fun isTireSwapTransitionActive(nowMs: Long): Boolean {
+        return isTireSwapTransitionActiveFor(isTireSlotActiveInA(), tireAnchorMsA, lastDrawnTirePhaseA, nowMs) ||
+            isTireSwapTransitionActiveFor(isTireSlotActiveInC(), tireAnchorMsC, lastDrawnTirePhaseC, nowMs)
+    }
+
+    private fun scheduleNextTireSwapWake(nowMs: Long) {
+        removeCallbacks(tireSwapWakeRunnable)
+        val anchor = when {
+            isTireSlotActiveInA() && tireAnchorMsA >= 0L -> tireAnchorMsA
+            isTireSlotActiveInC() && tireAnchorMsC >= 0L -> tireAnchorMsC
+            else -> return
+        }
+        val elapsed = (nowMs - anchor).coerceAtLeast(0L)
+        val interval = TirePressureSlotRenderer.SWAP_INTERVAL_MS
+        val remainingMs = interval - (elapsed % interval)
+        postDelayed(tireSwapWakeRunnable, remainingMs + 24L)
+    }
+
+    private fun updateCutePetPlaybackState() {
+        val canRender = !isPausedManually && isAttachedToWindow && (visibility == VISIBLE) &&
+            (windowVisibility == VISIBLE) && (alpha > 0.01f) && isShown
+        slotRenderersA[XiaoOuSlotType.CUTE_PET]?.setPlaybackActive(canRender && isCutePetSlotActiveInA())
+        slotRenderersC[XiaoOuSlotType.CUTE_PET]?.setPlaybackActive(canRender && isCutePetSlotActiveInC())
+
+        val nowMs = SystemClock.uptimeMillis()
+        val tireActiveA = canRender && isTireSlotActiveInA()
+        val tireActiveC = canRender && isTireSlotActiveInC()
+        slotRenderersA[XiaoOuSlotType.TIRE_PRESSURE]?.setPlaybackActive(tireActiveA)
+        slotRenderersC[XiaoOuSlotType.TIRE_PRESSURE]?.setPlaybackActive(tireActiveC)
+        if (!tireActiveA) {
+            tireAnchorMsA = -1L
+            lastDrawnTirePhaseA = -1L
+        } else if (tireAnchorMsA < 0L) {
+            tireAnchorMsA = nowMs
+            lastDrawnTirePhaseA = -1L
+        }
+        if (!tireActiveC) {
+            tireAnchorMsC = -1L
+            lastDrawnTirePhaseC = -1L
+        } else if (tireAnchorMsC < 0L) {
+            tireAnchorMsC = nowMs
+            lastDrawnTirePhaseC = -1L
+        }
+        if (tireActiveA || tireActiveC) {
+            scheduleNextTireSwapWake(nowMs)
+        } else {
+            removeCallbacks(tireSwapWakeRunnable)
+        }
     }
 
     private fun updateGForceSubscription() {
@@ -687,6 +799,8 @@ class CarWeatherCanvasView @JvmOverloads constructor(
     // ==========================================
     // 五行居中歌词与小时间动态切换状态
     // ==========================================
+    private var rawLyricLines: List<LyricLine> = emptyList()
+    private var appliedPreferTranslation: Boolean? = null
     private var lyricLines: List<LyricLine> = emptyList()
     private var currentLyricsPositionMs: Long = 0L
     private var activeLineIndex: Int = -1
@@ -874,9 +988,14 @@ class CarWeatherCanvasView @JvmOverloads constructor(
             liquidGlassProgress = if (isLiquidGlassEnabled) 1f else 0f
             xiaoOuAvoidanceEnabled = PrefsManager.isXiaoOuAvatarEnabled()
             slotCVisibilityProgress = if (xiaoOuAvoidanceEnabled) 0f else 1f
-            slotAType = XiaoOuSlotType.fromId(PrefsManager.getXiaoOuSlotA(), XiaoOuSlotType.WEATHER)
+            val modelType = try {
+                com.car.xiaoouscreen.car.CarGearManager.getInstance(context).getVehicleModelType()
+            } catch (_: Throwable) { com.car.xiaoouscreen.car.VehicleModelType.UNKNOWN }
+            val rawA = XiaoOuSlotType.fromId(PrefsManager.getXiaoOuSlotA(), XiaoOuSlotType.WEATHER)
+            val rawC = XiaoOuSlotType.fromId(PrefsManager.getXiaoOuSlotC(), XiaoOuSlotType.ALBUM_COVER)
+            slotAType = XiaoOuSlotType.fallbackIfUnsupported(rawA, modelType, rawC)
             prevSlotAType = slotAType
-            slotCType = XiaoOuSlotType.fromId(PrefsManager.getXiaoOuSlotC(), XiaoOuSlotType.ALBUM_COVER)
+            slotCType = XiaoOuSlotType.fallbackIfUnsupported(rawC, modelType, slotAType)
             prevSlotCType = slotCType
         } catch (_: Throwable) {
             isLiquidGlassEnabled = false
@@ -1166,6 +1285,8 @@ class CarWeatherCanvasView @JvmOverloads constructor(
         stopAnimation()
         removeCallbacks(clockTickRunnable)
         isClockTickerRunning = false
+        slotRenderersA[XiaoOuSlotType.CUTE_PET]?.setPlaybackActive(false)
+        slotRenderersC[XiaoOuSlotType.CUTE_PET]?.setPlaybackActive(false)
     }
 
     fun resumeAnimation() {
@@ -1186,6 +1307,8 @@ class CarWeatherCanvasView @JvmOverloads constructor(
         stopAnimation()
         removeCallbacks(clockTickRunnable)
         isClockTickerRunning = false
+        slotRenderersA[XiaoOuSlotType.CUTE_PET]?.setPlaybackActive(false)
+        slotRenderersC[XiaoOuSlotType.CUTE_PET]?.setPlaybackActive(false)
     }
 
     private fun cancelAllAnimators() {
@@ -1208,6 +1331,8 @@ class CarWeatherCanvasView @JvmOverloads constructor(
     fun destroy() {
         stopAnimation()
         cancelAllAnimators()
+        slotRenderersA.values.forEach { it.release() }
+        slotRenderersC.values.forEach { it.release() }
         if (isGForceSubscribed) {
             isGForceSubscribed = false
             try {
@@ -1285,6 +1410,7 @@ class CarWeatherCanvasView @JvmOverloads constructor(
             if (isRenderingActive) stopAnimation()
             removeCallbacks(clockTickRunnable)
             isClockTickerRunning = false
+            updateCutePetPlaybackState()
             return
         }
         val shouldRender = isAttachedToWindow && (visibility == VISIBLE) && (windowVisibility == VISIBLE) && (alpha > 0.01f) && isShown
@@ -1292,8 +1418,10 @@ class CarWeatherCanvasView @JvmOverloads constructor(
             stopAnimation()
             removeCallbacks(clockTickRunnable)
             isClockTickerRunning = false
+            updateCutePetPlaybackState()
             return
         }
+        updateCutePetPlaybackState()
         if (isContinuousAnimationNeeded()) {
             removeCallbacks(clockTickRunnable)
             isClockTickerRunning = false
@@ -1368,9 +1496,19 @@ class CarWeatherCanvasView @JvmOverloads constructor(
                 (liquidGlassProgress > 0.001f && liquidGlassProgress < 0.999f) ||
                 (callTransitionProgress > 0.001f && callTransitionProgress < 0.999f) ||
                 (callInfo.isDisplayActive && callInfo.state != CarCallManager.CallState.IDLE)
+        val nowUptime = SystemClock.uptimeMillis()
+        val hasSpeedPulse = isSpeedSlotActive() && (
+                (nowUptime - lastSpeedUpdateMs < 120L) ||
+                ((vehicleSpeedInfo.leverGearLabel == "D" || vehicleSpeedInfo.leverGearLabel == "M") &&
+                    vehicleSpeedInfo.tcuTargetGear != null &&
+                    vehicleSpeedInfo.tcuTargetGear in 1..7 &&
+                    vehicleSpeedInfo.tcuTargetGear != vehicleSpeedInfo.tcuActualGear)
+            )
         val isDynamicsActive = (isGForceSlotActive() && (gForceData.totalG > 0.015f || gForceData.peakG > 0.015f)) ||
-                (isMotorPowerSlotActive() && (SystemClock.uptimeMillis() - lastMotorPowerUpdateMs < 900L)) ||
-                (isRpmSlotActive() && (SystemClock.uptimeMillis() - lastRpmUpdateMs < 900L)) ||
+                (isMotorPowerSlotActive() && (nowUptime - lastMotorPowerUpdateMs < 900L)) ||
+                (isRpmSlotActive() && (nowUptime - lastRpmUpdateMs < 900L)) ||
+                hasSpeedPulse ||
+                isTireSwapTransitionActive(nowUptime) ||
                 currentTurnSignalInfo.isAnyTurnActive ||
                 currentLaneChangeAlert.hasAnyWarning
         val isLyricsTransitioning = lineScrollAnimator.isRunning
@@ -1407,9 +1545,18 @@ class CarWeatherCanvasView @JvmOverloads constructor(
         if (lyricsModeProgress > 0.001f && lyricsModeProgress < 0.999f) return true
         if (lineScrollAnimator.isRunning) return true
         if (callInfo.isDisplayActive && callInfo.state != CarCallManager.CallState.IDLE) return true
+        val hasSpeedPulse = isSpeedSlotActive() && (
+                (nowShiftMs - lastSpeedUpdateMs < 120L) ||
+                ((vehicleSpeedInfo.leverGearLabel == "D" || vehicleSpeedInfo.leverGearLabel == "M") &&
+                    vehicleSpeedInfo.tcuTargetGear != null &&
+                    vehicleSpeedInfo.tcuTargetGear in 1..7 &&
+                    vehicleSpeedInfo.tcuTargetGear != vehicleSpeedInfo.tcuActualGear)
+            )
         return (isGForceSlotActive() && (gForceData.totalG > 0.015f || gForceData.peakG > 0.015f)) ||
                 (isMotorPowerSlotActive() && (nowShiftMs - lastMotorPowerUpdateMs < 900L)) ||
                 (isRpmSlotActive() && (nowShiftMs - lastRpmUpdateMs < 900L)) ||
+                hasSpeedPulse ||
+                isTireSwapTransitionActive(nowShiftMs) ||
                 currentTurnSignalInfo.isAnyTurnActive ||
                 currentLaneChangeAlert.hasAnyWarning
     }
@@ -2292,8 +2439,23 @@ class CarWeatherCanvasView @JvmOverloads constructor(
         slotRenderContext.enginePeakRpm = rpmInfo.enginePeakRpm
         slotRenderContext.motorPeakRpm = rpmInfo.motorPeakRpm
         slotRenderContext.powertrainMode = rpmInfo.powertrainMode
+        slotRenderContext.vehicleSpeedKmh = vehicleSpeedInfo.speedKmh
+        slotRenderContext.vehicleSpeedValid = vehicleSpeedInfo.isValid
+        slotRenderContext.tcuActualGear = vehicleSpeedInfo.tcuActualGear
+        slotRenderContext.tcuTargetGear = vehicleSpeedInfo.tcuTargetGear
+        slotRenderContext.transmissionGearLabel = vehicleSpeedInfo.displayGearLabel
+        slotRenderContext.leverGearLabel = vehicleSpeedInfo.leverGearLabel
         slotRenderContext.currentGear = currentGear
+        slotRenderContext.tireInfo = tireInfo
         slotRenderContext.showSmallTimeInWeatherSlot = true
+        if (tireAnchorMsA >= 0L) {
+            lastDrawnTirePhaseA = (slotRenderContext.nowUptimeMs - tireAnchorMsA).coerceAtLeast(0L) /
+                TirePressureSlotRenderer.SWAP_INTERVAL_MS
+        }
+        if (tireAnchorMsC >= 0L) {
+            lastDrawnTirePhaseC = (slotRenderContext.nowUptimeMs - tireAnchorMsC).coerceAtLeast(0L) /
+                TirePressureSlotRenderer.SWAP_INTERVAL_MS
+        }
     }
 
     private fun drawSlotRenderer(
@@ -3221,9 +3383,11 @@ class CarWeatherCanvasView @JvmOverloads constructor(
         slotCVisibilityAnimator?.cancel()
         if (!smooth) {
             slotCVisibilityProgress = targetCVis
+            updateCutePetPlaybackState()
             invalidateFg()
             return
         }
+        updateCutePetPlaybackState()
         slotCVisibilityAnimator = ValueAnimator.ofFloat(slotCVisibilityProgress, targetCVis).apply {
             duration = 280L
             interpolator = DecelerateInterpolator()
@@ -3231,6 +3395,13 @@ class CarWeatherCanvasView @JvmOverloads constructor(
                 slotCVisibilityProgress = it.animatedValue as Float
                 invalidateFg()
             }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    slotCVisibilityProgress = targetCVis
+                    updateCutePetPlaybackState()
+                    invalidateFg()
+                }
+            })
             start()
         }
         wakeUpAnimation()
@@ -3245,22 +3416,28 @@ class CarWeatherCanvasView @JvmOverloads constructor(
     }
 
     fun setSlotA(type: XiaoOuSlotType, smooth: Boolean = true) {
-        if (slotAType == type && slotATransitionProgress >= 0.999f) return
+        val modelType = try {
+            com.car.xiaoouscreen.car.CarGearManager.getInstance(context).getVehicleModelType()
+        } catch (_: Throwable) { com.car.xiaoouscreen.car.VehicleModelType.UNKNOWN }
+        val safeType = XiaoOuSlotType.fallbackIfUnsupported(type, modelType, slotCType)
+        if (slotAType == safeType && slotATransitionProgress >= 0.999f) return
         slotAAnimator?.cancel()
         if (!smooth) {
-            prevSlotAType = type
-            slotAType = type
+            prevSlotAType = safeType
+            slotAType = safeType
             slotATransitionProgress = 1f
             updateSafeBounds()
             updateGForceSubscription()
+            updateCutePetPlaybackState()
             invalidateFg()
             return
         }
         prevSlotAType = slotAType
-        slotAType = type
+        slotAType = safeType
         slotATransitionProgress = 0f
         updateSafeBounds()
         updateGForceSubscription()
+        updateCutePetPlaybackState()
         slotAAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
             duration = 260L
             interpolator = DecelerateInterpolator()
@@ -3274,6 +3451,7 @@ class CarWeatherCanvasView @JvmOverloads constructor(
                     slotATransitionProgress = 1f
                     prevSlotAType = slotAType
                     updateGForceSubscription()
+                    updateCutePetPlaybackState()
                     invalidateFg()
                     onSceneRenderUpdated?.invoke()
                 }
@@ -3284,22 +3462,28 @@ class CarWeatherCanvasView @JvmOverloads constructor(
     }
 
     fun setSlotC(type: XiaoOuSlotType, smooth: Boolean = true) {
-        if (slotCType == type && slotCTransitionProgress >= 0.999f) return
+        val modelType = try {
+            com.car.xiaoouscreen.car.CarGearManager.getInstance(context).getVehicleModelType()
+        } catch (_: Throwable) { com.car.xiaoouscreen.car.VehicleModelType.UNKNOWN }
+        val safeType = XiaoOuSlotType.fallbackIfUnsupported(type, modelType, slotAType)
+        if (slotCType == safeType && slotCTransitionProgress >= 0.999f) return
         slotCAnimator?.cancel()
         if (!smooth) {
-            prevSlotCType = type
-            slotCType = type
+            prevSlotCType = safeType
+            slotCType = safeType
             slotCTransitionProgress = 1f
             updateSafeBounds()
             updateGForceSubscription()
+            updateCutePetPlaybackState()
             invalidateFg()
             return
         }
         prevSlotCType = slotCType
-        slotCType = type
+        slotCType = safeType
         slotCTransitionProgress = 0f
         updateSafeBounds()
         updateGForceSubscription()
+        updateCutePetPlaybackState()
         slotCAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
             duration = 260L
             interpolator = DecelerateInterpolator()
@@ -3313,6 +3497,7 @@ class CarWeatherCanvasView @JvmOverloads constructor(
                     slotCTransitionProgress = 1f
                     prevSlotCType = slotCType
                     updateGForceSubscription()
+                    updateCutePetPlaybackState()
                     invalidateFg()
                     onSceneRenderUpdated?.invoke()
                 }
@@ -3432,7 +3617,7 @@ class CarWeatherCanvasView @JvmOverloads constructor(
             }
             albumCoverBitmap = bmp
             try {
-                com.car.xiaoouscreen.XiaoOuApplication.rhythmEngine.onCoverLoaded(bmp)
+                com.car.xiaoouscreen.XiaoOuApplication.rhythmEngine.onCoverLoaded(bmp, normalized)
             } catch (_: Exception) {}
             coverFadeAnimator?.cancel()
             if (!smooth) {
@@ -3458,6 +3643,14 @@ class CarWeatherCanvasView @JvmOverloads constructor(
     fun setBatteryInfo(info: CarGearManager.BatteryInfo) {
         if (batteryInfo == info) return
         batteryInfo = info
+        invalidateFg()
+    }
+
+    fun setTireInfo(info: TirePressureInfo) {
+        if (tireInfo == info) return
+        tireInfo = info
+        slotRenderersA[XiaoOuSlotType.TIRE_PRESSURE]?.invalidateData()
+        slotRenderersC[XiaoOuSlotType.TIRE_PRESSURE]?.invalidateData()
         invalidateFg()
     }
 
@@ -3487,6 +3680,13 @@ class CarWeatherCanvasView @JvmOverloads constructor(
         wakeUpAnimation()
     }
 
+    fun setVehicleSpeedInfo(info: CarGearManager.VehicleSpeedInfo) {
+        if (vehicleSpeedInfo == info) return
+        vehicleSpeedInfo = info
+        lastSpeedUpdateMs = SystemClock.uptimeMillis()
+        wakeUpAnimation()
+    }
+
     fun setGear(gear: String) {
         if (currentGear != gear) {
             currentGear = gear
@@ -3498,7 +3698,21 @@ class CarWeatherCanvasView @JvmOverloads constructor(
     // 歌词数据与播放进度同步 API
     // ==========================================
     fun setLyrics(lines: List<LyricLine>) {
-        if (lyricLines == lines && activeLineIndex >= 0) return
+        val preferTranslation = PrefsManager.isPreferTranslationLyrics()
+        if (rawLyricLines == lines && appliedPreferTranslation == preferTranslation && activeLineIndex >= 0) return
+        rawLyricLines = lines
+        appliedPreferTranslation = preferTranslation
+        applyResolvedLyrics(LyricLine.resolveDisplayList(lines, preferTranslation))
+    }
+
+    fun refreshLanguageMode() {
+        val preferTranslation = PrefsManager.isPreferTranslationLyrics()
+        if (appliedPreferTranslation == preferTranslation) return
+        appliedPreferTranslation = preferTranslation
+        applyResolvedLyrics(LyricLine.resolveDisplayList(rawLyricLines, preferTranslation))
+    }
+
+    private fun applyResolvedLyrics(lines: List<LyricLine>) {
         lyricLines = lines
         activeLineIndex = -1
         activeLineMeasuredIdx = -1

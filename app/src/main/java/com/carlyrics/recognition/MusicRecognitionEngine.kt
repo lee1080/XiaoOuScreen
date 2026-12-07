@@ -14,9 +14,13 @@ import android.media.session.MediaController
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
+import android.os.Process
+import android.os.SystemClock
 import android.service.notification.StatusBarNotification
 import android.util.Log
+import android.view.KeyEvent
 import androidx.core.content.ContextCompat
 import com.carlyrics.model.CurrentTrack
 import com.carlyrics.model.MusicSource
@@ -91,33 +95,7 @@ class MusicRecognitionEngine(private val context: Context) {
          * 校验曲名/歌手是否属于前台保活、系统通知等无效占位符
          */
         fun isInvalidPlaceholderTrack(title: String?, artist: String?): Boolean {
-            val t = title?.trim() ?: ""
-            val a = artist?.trim() ?: ""
-            if (t.isEmpty() || t == "0" || t.all { it.isDigit() }) return true
-
-            // 精准占位符与电台过滤词 (切勿使用泛化子串如 "am" / "fm"，否则会导致 "Yamy"、"Sam"、"Dream" 等正常歌手/曲名被误拦截)
-            val invalidKeywords = listOf(
-                "正在运行", "点击进入", "点按即可", "点按了解", "了解详情",
-                "已打开", "后台运行", "运行中", "service 正在运行", "服务正在运行",
-                "mobilelog", "mtklogger", "手势识别", "未在播放", "暂无播放",
-                "无播放内容", "未知歌曲", "喜马拉雅", "收音机", "网络电台", "车机电台",
-                "fm电台", "am电台", "fm广播", "am广播"
-            )
-            val tLower = t.lowercase()
-            val aLower = a.lowercase()
-            for (kw in invalidKeywords) {
-                if (tLower.contains(kw) || aLower.contains(kw)) {
-                    return true
-                }
-            }
-
-            // 独立词频段收音机判定 (仅当作为独立单词且紧跟频段数字时拦截，如 "FM 91.8" / "AM 1024")
-            val radioRegex = Regex("""(^|\s)(fm|am)\s*\d+""", RegexOption.IGNORE_CASE)
-            if (radioRegex.containsMatchIn(t) || radioRegex.containsMatchIn(a)) {
-                return true
-            }
-
-            return false
+            return TrackIdentityAnchor.isInvalidPlaceholderTrack(title, artist)
         }
 
         fun isBlacklistedPackage(packageName: String): Boolean {
@@ -141,6 +119,9 @@ class MusicRecognitionEngine(private val context: Context) {
 
     private val _currentTrack = MutableStateFlow<CurrentTrack?>(null)
     val currentTrack: StateFlow<CurrentTrack?> = _currentTrack
+
+    /** 蓝牙歌词占坑标题防护与真实曲目身份锚定器 */
+    private val trackIdentityAnchor = TrackIdentityAnchor()
 
     /** 通知栏实时反射嗅探提取到的实时歌词 */
     private val _liveNotificationLyric = MutableStateFlow<NotificationLyric?>(null)
@@ -256,8 +237,22 @@ class MusicRecognitionEngine(private val context: Context) {
     @Volatile
     private var isBtReceiverRegistered: Boolean = false
 
+    @Volatile
+    private var pollingThread: HandlerThread? = null
+    @Volatile
     private var pollingHandler: Handler? = null
     private val pollingRunnable = Runnable { scanAllSessions() }
+
+    private fun registerControllerCallback(controller: MediaController, callback: MediaController.Callback) {
+        val handler = pollingHandler
+        try {
+            if (handler != null) {
+                controller.registerCallback(callback, handler)
+            } else {
+                controller.registerCallback(callback)
+            }
+        } catch (_: Exception) {}
+    }
 
     /** SecurityException 标志：MediaSession 注册失败时设为 true，供外部查询 */
     @Volatile
@@ -285,6 +280,8 @@ class MusicRecognitionEngine(private val context: Context) {
     private fun updateCurrentTrack(candidate: CurrentTrack?, reason: String) {
         if (candidate == null) {
             _currentTrack.value = null
+            _liveNotificationLyric.value = null
+            trackIdentityAnchor.reset()
             return
         }
 
@@ -309,7 +306,7 @@ class MusicRecognitionEngine(private val context: Context) {
             // 若蓝牙仍在播放而车载镜像帧先行收到车机静音/暂停信号(isPlaying=false)，转交为当前 BLUETOOTH 音轨的暂停状态。
             if (current.source == MusicSource.BLUETOOTH &&
                 candidate.source == MusicSource.KUGOU_NATIVE &&
-                current.title == candidate.title &&
+                trackIdentityAnchor.matchesBluetoothMirror(current.title, candidate.title) &&
                 candidate.nativeLyrics.isNullOrEmpty() &&
                 candidate.nativeCoverUrl.isNullOrBlank()
             ) {
@@ -333,7 +330,7 @@ class MusicRecognitionEngine(private val context: Context) {
             // 2.6 若此前因某种时序让仅作蓝牙镜像且无原生词/封面的 KUGOU_NATIVE 暂居高位，蓝牙真实通道到达同名歌时允许夺回焦点
             val isBtReclaimingMirror = (candidate.source == MusicSource.BLUETOOTH &&
                 current.source == MusicSource.KUGOU_NATIVE &&
-                current.title == candidate.title &&
+                trackIdentityAnchor.matchesBluetoothMirror(candidate.title, current.title) &&
                 current.nativeLyrics.isNullOrEmpty() &&
                 current.nativeCoverUrl.isNullOrBlank())
 
@@ -388,8 +385,13 @@ class MusicRecognitionEngine(private val context: Context) {
             isBtA2dpStreaming = false
             btPausedOrSuppressed = true
             lastBtPauseMs = android.os.SystemClock.elapsedRealtime()
+            if (candidate.source == MusicSource.KUGOU_NATIVE || candidate.source == MusicSource.NOTIFICATION) {
+                trackIdentityAnchor.reset()
+            }
         }
-        lastAudioInactiveMs = 0L
+        if (candidate.isPlaying) {
+            lastAudioInactiveMs = 0L
+        }
         lastDetectionSource = if (candidate.isPlaying) "$reason-Active" else "$reason-Paused"
 
         if (isRealArbitration) {
@@ -453,7 +455,16 @@ class MusicRecognitionEngine(private val context: Context) {
         var isBtStalledConfirmed = false
 
         if (!isNewTrack && pos > 0L) {
-            if (timeDelta in 1..399) {
+            if (posDelta < -1500L) {
+                // 进度发生大幅回退（如单曲重播归零、用户拖动后退、或脏进度被真实进度纠偏）：
+                // 立即刷新采样基准，防止 lastSamplePos 卡死在高位长达 3.5 秒导致持续误判暂停
+                lastSamplePos = pos
+                lastSampleTime = now
+                lastPosAdvanceTime = now
+                if (!rawIsPlaying) {
+                    isDynamicPlayingConfirmed = false
+                }
+            } else if (timeDelta in 0..399) {
                 // 多通道毫秒级回声窗口 (<400ms)：
                 // 若进度明确向前推进 (>0)，记录最新进度并刷新推进时间戳；
                 // 若 posDelta == 0（典型如 AVRCP 刚推进后 16ms 内 PlaybackState 携带同进度回声），保持原采样基准不动，绝不误判停滞
@@ -497,10 +508,13 @@ class MusicRecognitionEngine(private val context: Context) {
             } else if (timeDelta >= 3500) {
                 if (posDelta > 0L) {
                     lastPosAdvanceTime = now
-                } else if (posDelta == 0L && source == MusicSource.BLUETOOTH && lastSamplePos > 0L && now - lastPosAdvanceTime >= 2200L) {
+                    isDynamicPlayingConfirmed = true
+                } else if (posDelta == 0L && lastSamplePos > 0L) {
                     isDynamicPlayingConfirmed = false
-                    isBtA2dpStreaming = false
-                    isBtStalledConfirmed = true
+                    if (source == MusicSource.BLUETOOTH && now - lastPosAdvanceTime >= 2200L) {
+                        isBtA2dpStreaming = false
+                        isBtStalledConfirmed = true
+                    }
                 }
                 lastSamplePos = pos
                 lastSampleTime = now
@@ -535,10 +549,26 @@ class MusicRecognitionEngine(private val context: Context) {
                 // 蓝牙在已有递增进度前提下停滞超过 2s（典型如静音按钮只暂停手机但未发 AVRCP PAUSED），强制收敛为暂停
                 false
             } else if (isDynamicPlayingConfirmed == false) {
-                // 虽报播放，但采样发现进度长期停滞不动
-                // 此时检测音频流是否真的在响
+                // 虽报播放，但采样发现进度长期停滞不动：检测音频流是否仍在响；
+                // 若此前已收敛为暂停态 (current?.isPlaying != true)，绝不再给陈旧 STATE_PLAYING 授予 3s 假复苏窗口
                 val isAudioReallyActive = isBtA2dpStreaming || try { audioManager.isMusicActive } catch (_: Exception) { false }
-                isAudioReallyActive
+                if (isAudioReallyActive) {
+                    lastAudioInactiveMs = 0L
+                    true
+                } else if (source != MusicSource.BLUETOOTH) {
+                    val wasPlaying = _currentTrack.value?.isPlaying == true
+                    if (!wasPlaying) {
+                        false
+                    } else {
+                        if (lastAudioInactiveMs == 0L) {
+                            lastAudioInactiveMs = now
+                        }
+                        // 非蓝牙播放器正在播期间允许短暂 (<3s) 音频闪断不立刻判暂停
+                        (now - lastAudioInactiveMs) < 3000L
+                    }
+                } else {
+                    false
+                }
             } else {
                 true
             }
@@ -647,13 +677,6 @@ class MusicRecognitionEngine(private val context: Context) {
             val stateCode = pbState?.state ?: -1
             val rawPos = pbState?.position ?: intent.getLongExtra("position", PlaybackState.PLAYBACK_POSITION_UNKNOWN)
             val current = _currentTrack.value
-            val initialPos = if (rawPos != PlaybackState.PLAYBACK_POSITION_UNKNOWN && rawPos > 0L) {
-                rawPos
-            } else if (current != null && current.title == title && current.position > 0L) {
-                current.position
-            } else {
-                0L
-            }
 
             // NforeBluetooth AVRCP TRACK_EVENT 底层实现中，mPlayStatus==2 为 PLAYING，3 为 PAUSED
             // 注意不要与标准 PlaybackState.STATE_PAUSED(2) 混用；且暂停前需交由 resolveDynamicStateAndPos 仲裁
@@ -680,10 +703,31 @@ class MusicRecognitionEngine(private val context: Context) {
                 return
             }
 
+            // 蓝牙歌词占坑标题防护与真实曲目身份锚定
+            val resolution = trackIdentityAnchor.resolve(
+                rawTitle = title,
+                rawArtist = artist,
+                durationMs = duration,
+                positionMs = rawPos,
+                mediaId = "",
+                source = MusicSource.BLUETOOTH,
+                packageName = "com.android.bluetooth"
+            )
+            val resolvedTitle = resolution.title
+            val resolvedArtist = resolution.artist
+
+            val initialPos = if (rawPos != PlaybackState.PLAYBACK_POSITION_UNKNOWN && rawPos > 0L) {
+                rawPos
+            } else if (current != null && current.title == resolvedTitle && current.position > 0L) {
+                current.position
+            } else {
+                0L
+            }
+
             // 基于进度递增/停滞的动态状态判定与切歌脏进度拦截
             val (resolvedPos, resolvedPlaying) = resolveDynamicStateAndPos(
-                title = title,
-                artist = artist,
+                title = resolvedTitle,
+                artist = resolvedArtist,
                 rawPos = initialPos,
                 rawIsPlaying = rawIsPlaying,
                 source = MusicSource.BLUETOOTH,
@@ -703,8 +747,8 @@ class MusicRecognitionEngine(private val context: Context) {
             }
 
             val track = CurrentTrack(
-                title = title,
-                artist = artist,
+                title = resolvedTitle,
+                artist = resolvedArtist,
                 album = album,
                 duration = duration,
                 position = resolvedPos,
@@ -713,7 +757,8 @@ class MusicRecognitionEngine(private val context: Context) {
                 isPlaying = resolvedPlaying
             )
             updateCurrentTrack(track, "Bluetooth-AVRCP")
-            AppLogger.d(TAG, "AVRCP track resolved: title=$title, artist=$artist, isPlaying=$resolvedPlaying (raw=$rawIsPlaying), pos=$resolvedPos, dur=$duration")
+            dispatchLiveTitleLyricIfNeeded(resolution, "com.android.bluetooth")
+            AppLogger.d(TAG, "AVRCP track resolved: title=$resolvedTitle (raw=$title), artist=$resolvedArtist, isPlaying=$resolvedPlaying (raw=$rawIsPlaying), pos=$resolvedPos, dur=$duration, liveLyric=${resolution.liveLyricText != null}")
         } catch (e: Exception) {
             Log.w(TAG, "handleAvrcpTrackEvent failed: ${e.message}", e)
         }
@@ -764,7 +809,9 @@ class MusicRecognitionEngine(private val context: Context) {
                 val current = _currentTrack.value
                 if (current != null && (current.source == MusicSource.BLUETOOTH || current.packageName.contains("bluetooth"))) {
                     _currentTrack.value = null
+                    _liveNotificationLyric.value = null
                     lastBluetoothTrack = null
+                    trackIdentityAnchor.reset()
                     lastDetectionSource = "Bluetooth-Disconnected"
                 }
             }
@@ -801,10 +848,10 @@ class MusicRecognitionEngine(private val context: Context) {
             }
 
             val posObj = extras?.get("position")
-            val position = when (posObj) {
+            val rawPosition = when (posObj) {
                 is Number -> posObj.toLong()
-                is String -> posObj.toLongOrNull() ?: 0L
-                else -> 0L
+                is String -> posObj.toLongOrNull() ?: PlaybackState.PLAYBACK_POSITION_UNKNOWN
+                else -> PlaybackState.PLAYBACK_POSITION_UNKNOWN
             }
 
             val playingObj = extras?.get("playing")
@@ -827,18 +874,28 @@ class MusicRecognitionEngine(private val context: Context) {
                 return
             }
 
+            val resolution = trackIdentityAnchor.resolve(
+                rawTitle = title,
+                rawArtist = artist,
+                durationMs = duration,
+                positionMs = rawPosition,
+                mediaId = "",
+                source = MusicSource.BROADCAST,
+                packageName = pkg
+            )
+
             val (resolvedPos, resolvedPlaying) = resolveDynamicStateAndPos(
-                title = title,
-                artist = artist,
-                rawPos = position.coerceAtLeast(0L),
+                title = resolution.title,
+                artist = resolution.artist,
+                rawPos = rawPosition.coerceAtLeast(0L),
                 rawIsPlaying = isPlaying,
                 source = MusicSource.BROADCAST,
                 packageName = pkg
             )
 
             val track = CurrentTrack(
-                title = title,
-                artist = artist,
+                title = resolution.title,
+                artist = resolution.artist,
                 album = album,
                 duration = duration,
                 position = resolvedPos,
@@ -848,6 +905,7 @@ class MusicRecognitionEngine(private val context: Context) {
             )
 
             updateCurrentTrack(track, "Broadcast($pkg)")
+            dispatchLiveTitleLyricIfNeeded(resolution, pkg)
         } catch (e: Exception) {
             Log.w(TAG, "handleGeneralMusicBroadcast error: ${e.message}", e)
         }
@@ -923,7 +981,7 @@ class MusicRecognitionEngine(private val context: Context) {
                             AppLogger.d(TAG, "A2dpMediaBrowser connected OK! token=$token")
                             val controller = MediaController(context, token)
                             val callback = createMediaCallback(controller)
-                            controller.registerCallback(callback)
+                            registerControllerCallback(controller, callback)
                             activeControllers[controller.packageName] = controller
                             activeCallbacks[controller.packageName] = callback
                             controller.metadata?.let { md ->
@@ -990,7 +1048,7 @@ class MusicRecognitionEngine(private val context: Context) {
                     if (!activeControllers.containsKey(pkg)) {
                         AppLogger.d(TAG, "New media session: $pkg")
                         val callback = createMediaCallback(controller)
-                        try { controller.registerCallback(callback) } catch (_: Exception) {}
+                        registerControllerCallback(controller, callback)
                         activeControllers[pkg] = controller
                         activeCallbacks[pkg] = callback
                     }
@@ -1041,6 +1099,16 @@ class MusicRecognitionEngine(private val context: Context) {
         }
 
         if (isBestPlaying || isBestPaused) {
+            // 保护原车酷狗 AIDL 专线：在 KUGOU_NATIVE 活跃且已绑定时，不被其自身的滞后 MediaSession 覆盖降级
+            if (current != null &&
+                current.source == MusicSource.KUGOU_NATIVE &&
+                current.isPlaying &&
+                pkg == KuGouNativeClient.KUGOU_PACKAGE &&
+                kuGouClient.isBound
+            ) {
+                verifyKuGouSyncIfNeeded(current)
+                return
+            }
             // 前置避让：如果选出的最佳会话并未在播且属于另一款播放器，绝不能调用 buildTrack 污染当前活跃音轨的状态机
             if (!isBestPlaying && current != null && pkg != current.packageName) {
                 if (current.isPlaying) {
@@ -1054,8 +1122,9 @@ class MusicRecognitionEngine(private val context: Context) {
                     val title = metadata.getString(MediaMetadata.METADATA_KEY_TITLE)
                     if (!title.isNullOrBlank()) {
                         val appName = getAppDisplayName(pkg)
-                        val track = buildTrack(best, metadata, bestState)
+                        val (track, resolution) = buildTrackWithResolution(best, metadata, bestState)
                         updateCurrentTrack(track, "MediaSession($appName)")
+                        dispatchLiveTitleLyricIfNeeded(resolution, pkg)
                         return
                     }
                 }
@@ -1089,10 +1158,11 @@ class MusicRecognitionEngine(private val context: Context) {
                     return
                 }
                 val now = android.os.SystemClock.elapsedRealtime()
+                val inactiveThreshold = if (st == PlaybackState.STATE_PLAYING || st == PlaybackState.STATE_BUFFERING) 3000L else 1500L
                 if (lastAudioInactiveMs == 0L) {
                     lastAudioInactiveMs = now
-                } else if (now - lastAudioInactiveMs >= 1200L && now - lastPosAdvanceTime >= 1200L) {
-                    AppLogger.i(TAG, "🎵 检测到三方播放器(${current.packageName})音频流静默且进度停滞，自动收敛为暂停状态")
+                } else if (now - lastAudioInactiveMs >= inactiveThreshold && now - lastPosAdvanceTime >= 1500L) {
+                    AppLogger.i(TAG, "🎵 检测到三方播放器(${current.packageName})音频流静默且进度停滞(${now - lastAudioInactiveMs}ms)，自动收敛为暂停状态")
                     _currentTrack.value = current.copy(isPlaying = false)
                     lastDetectionSource = "MediaSession-AudioInactive"
                     return
@@ -1110,13 +1180,16 @@ class MusicRecognitionEngine(private val context: Context) {
         _currentTrack.value = null
     }
 
-    private fun buildTrack(
+    private fun buildTrackWithResolution(
         controller: MediaController,
         metadata: MediaMetadata,
-        state: PlaybackState?
-    ): CurrentTrack {
-        val title = metadata.getString(MediaMetadata.METADATA_KEY_TITLE) ?: ""
-        val artist = metadata.getString(MediaMetadata.METADATA_KEY_ARTIST) ?: ""
+        state: PlaybackState?,
+        checkPreempt: Boolean = false
+    ): Pair<CurrentTrack, TrackIdentityResolution>? {
+        val rawTitle = metadata.getString(MediaMetadata.METADATA_KEY_TITLE) ?: ""
+        if (checkPreempt && rawTitle.isEmpty()) return null
+
+        val rawArtist = metadata.getString(MediaMetadata.METADATA_KEY_ARTIST) ?: ""
         val album = metadata.getString(MediaMetadata.METADATA_KEY_ALBUM) ?: ""
         val duration = metadata.getLong(MediaMetadata.METADATA_KEY_DURATION)
         val mediaId = (metadata.getString(MediaMetadata.METADATA_KEY_MEDIA_ID)
@@ -1125,7 +1198,7 @@ class MusicRecognitionEngine(private val context: Context) {
             ?: metadata.description?.mediaUri?.toString()
             ?: try { controller.extras?.getString("media_id") ?: controller.extras?.getString("track_id") } catch (_: Exception) { null }
             ?: "").trim()
-        val pkg = try { controller.packageName } catch (_: Exception) { "" }
+        val pkg = try { controller.packageName } catch (_: Exception) { if (checkPreempt) "unknown" else "" }
         val wholeLyrics = metadata.getString("android.honor.media.metadata.LYRICS_WHOLE")
             ?: metadata.getString("hicar.media.metadata.LYRICS")
             ?: metadata.getString("android.media.metadata.LYRICS")
@@ -1137,15 +1210,6 @@ class MusicRecognitionEngine(private val context: Context) {
                 parsed
             } else null
         } else null
-        val rawPos = state?.position?.takeIf { it != PlaybackState.PLAYBACK_POSITION_UNKNOWN } ?: 0L
-        val current = _currentTrack.value
-        val position = if (rawPos > 0L) {
-            rawPos
-        } else if (current != null && current.title == title && current.position > 0L) {
-            current.position
-        } else {
-            rawPos.coerceAtLeast(0L)
-        }
 
         val isBt = pkg.contains("bluetooth")
         val isPlaying = if (isBt) {
@@ -1153,7 +1217,45 @@ class MusicRecognitionEngine(private val context: Context) {
         } else {
             state?.state == PlaybackState.STATE_PLAYING || state?.state == PlaybackState.STATE_BUFFERING
         }
+
+        val rawPos = state?.position ?: PlaybackState.PLAYBACK_POSITION_UNKNOWN
+        val current = _currentTrack.value
+        if (checkPreempt) {
+            val isSameBtMirror = (isBt && current != null && current.source == MusicSource.KUGOU_NATIVE &&
+                trackIdentityAnchor.matchesBluetoothMirror(rawTitle, current.title) &&
+                current.nativeLyrics.isNullOrEmpty() && current.nativeCoverUrl.isNullOrBlank())
+            if (!isPlaying && current != null && pkg != current.packageName && !isBt && !isSameBtMirror) {
+                // 后台暂停音轨不得重置当前活跃音轨的动态进度跟踪状态
+                return null
+            }
+            if (!isPlaying && isBt && current != null && current.isPlaying &&
+                current.source != MusicSource.BLUETOOTH && !isBtA2dpStreaming && !isSameBtMirror
+            ) {
+                return null
+            }
+        }
+
         val source = if (isBt) MusicSource.BLUETOOTH else MusicSource.MEDIA_SESSION
+        val resolution = trackIdentityAnchor.resolve(
+            rawTitle = rawTitle,
+            rawArtist = rawArtist,
+            durationMs = duration,
+            positionMs = rawPos,
+            mediaId = mediaId,
+            source = source,
+            packageName = pkg,
+            hasNativeLyrics = !nativeLyrics.isNullOrEmpty()
+        )
+        val title = resolution.title
+        val artist = resolution.artist
+
+        val position = if (rawPos != PlaybackState.PLAYBACK_POSITION_UNKNOWN && rawPos > 0L) {
+            rawPos
+        } else if (current != null && current.title == title && current.position > 0L) {
+            current.position
+        } else {
+            0L
+        }
 
         val (resolvedPos, resolvedPlaying) = resolveDynamicStateAndPos(
             title = title,
@@ -1164,17 +1266,7 @@ class MusicRecognitionEngine(private val context: Context) {
             packageName = pkg
         )
 
-        val artBmp = try {
-            metadata.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
-                ?: metadata.getBitmap(MediaMetadata.METADATA_KEY_ART)
-        } catch (_: Exception) { null }
-
-        if (artBmp != null) {
-            try {
-                com.car.xiaoouscreen.XiaoOuApplication.rhythmEngine.onCoverLoaded(artBmp)
-            } catch (_: Exception) {}
-        }
-
+        // 不直接使用未上屏显示的 MediaMetadata 位图抢锁氛围灯取色，避免陈旧缩略图/应用图标与实际展示封面不一致
         val artUri = try {
             metadata.getString(MediaMetadata.METADATA_KEY_ALBUM_ART_URI)
                 ?: metadata.getString(MediaMetadata.METADATA_KEY_ART_URI)
@@ -1193,10 +1285,18 @@ class MusicRecognitionEngine(private val context: Context) {
             nativeLyrics = nativeLyrics,
             nativeCoverUrl = artUri ?: if (current != null && current.title == title && current.artist == artist) current.nativeCoverUrl else null
         )
-        if (isBt) {
+        if (!checkPreempt && isBt) {
             lastBluetoothTrack = track
         }
-        return track
+        return Pair(track, resolution)
+    }
+
+    private fun buildTrackWithResolution(
+        controller: MediaController,
+        metadata: MediaMetadata,
+        state: PlaybackState?
+    ): Pair<CurrentTrack, TrackIdentityResolution> {
+        return buildTrackWithResolution(controller, metadata, state, checkPreempt = false)!!
     }
 
     /**
@@ -1204,99 +1304,16 @@ class MusicRecognitionEngine(private val context: Context) {
      */
     private fun onMetadataFrom(controller: MediaController, metadata: MediaMetadata) {
         try {
-            val title = metadata.getString(MediaMetadata.METADATA_KEY_TITLE) ?: return
-
-            val artist = metadata.getString(MediaMetadata.METADATA_KEY_ARTIST) ?: ""
-            val album = metadata.getString(MediaMetadata.METADATA_KEY_ALBUM) ?: ""
-            val duration = metadata.getLong(MediaMetadata.METADATA_KEY_DURATION)
-            val mediaId = (metadata.getString(MediaMetadata.METADATA_KEY_MEDIA_ID)
-                ?: metadata.getString(MediaMetadata.METADATA_KEY_MEDIA_URI)
-                ?: metadata.description?.mediaId
-                ?: metadata.description?.mediaUri?.toString()
-                ?: try { controller.extras?.getString("media_id") ?: controller.extras?.getString("track_id") } catch (_: Exception) { null }
-                ?: "").trim()
-            val pkg = try { controller.packageName } catch (_: Exception) { "unknown" }
-            val wholeLyrics = metadata.getString("android.honor.media.metadata.LYRICS_WHOLE")
-                ?: metadata.getString("hicar.media.metadata.LYRICS")
-                ?: metadata.getString("android.media.metadata.LYRICS")
-                ?: metadata.getString("android.media.metadata.EXTRA_LYRICS")
-            val nativeLyrics = if (!wholeLyrics.isNullOrBlank()) {
-                val parsed = com.carlyrics.lyrics.LyricsApiManager.parseLrcText(wholeLyrics)
-                if (parsed.isNotEmpty()) {
-                    Log.i(TAG, "从播放器($pkg) 成功捕获原生透传整首歌词! 行数: ${parsed.size}")
-                    parsed
-                } else null
-            } else null
-            val state = controller.playbackState
-            val isBt = pkg.contains("bluetooth")
-
-            val isPlaying = if (isBt) {
-                isBluetoothPlaying(state)
-            } else {
-                (state?.state == PlaybackState.STATE_PLAYING || state?.state == PlaybackState.STATE_BUFFERING)
-            }
-
-            val rawPos = state?.position ?: PlaybackState.PLAYBACK_POSITION_UNKNOWN
-            val current = _currentTrack.value
-            val isSameBtMirror = (isBt && current != null && current.source == MusicSource.KUGOU_NATIVE &&
-                current.title == title && current.nativeLyrics.isNullOrEmpty() && current.nativeCoverUrl.isNullOrBlank())
-            if (!isPlaying && current != null && pkg != current.packageName && !isBt && !isSameBtMirror) {
-                // 后台暂停音轨不得重置当前活跃音轨的动态进度跟踪状态
-                return
-            }
-            if (!isPlaying && isBt && current != null && current.isPlaying && current.source != MusicSource.BLUETOOTH && !isBtA2dpStreaming && !isSameBtMirror) {
-                return
-            }
-
-            val pos = if (rawPos != PlaybackState.PLAYBACK_POSITION_UNKNOWN && rawPos > 0L) {
-                rawPos
-            } else if (current != null && current.title == title && current.position > 0L) {
-                current.position
-            } else {
-                0L
-            }
-
-            val source = if (isBt) MusicSource.BLUETOOTH else MusicSource.MEDIA_SESSION
-            val (resolvedPos, resolvedPlaying) = resolveDynamicStateAndPos(
-                title = title,
-                artist = artist,
-                rawPos = pos,
-                rawIsPlaying = isPlaying,
-                source = source,
-                packageName = pkg
-            )
-
-            val artBmp = try {
-                metadata.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
-                    ?: metadata.getBitmap(MediaMetadata.METADATA_KEY_ART)
-            } catch (_: Exception) { null }
-
-            if (artBmp != null) {
-                try {
-                    com.car.xiaoouscreen.XiaoOuApplication.rhythmEngine.onCoverLoaded(artBmp)
-                } catch (_: Exception) {}
-            }
-
-            val artUri = try {
-                metadata.getString(MediaMetadata.METADATA_KEY_ALBUM_ART_URI)
-                    ?: metadata.getString(MediaMetadata.METADATA_KEY_ART_URI)
-            } catch (_: Exception) { null }
-
-            val track = CurrentTrack(
-                title = title,
-                artist = artist,
-                album = album,
-                duration = duration,
-                position = resolvedPos,
-                source = source,
-                packageName = pkg,
-                isPlaying = resolvedPlaying,
-                mediaId = mediaId,
-                nativeLyrics = nativeLyrics,
-                nativeCoverUrl = artUri ?: if (current != null && current.title == title && current.artist == artist) current.nativeCoverUrl else null
-            )
+            val (track, resolution) = buildTrackWithResolution(
+                controller = controller,
+                metadata = metadata,
+                state = controller.playbackState,
+                checkPreempt = true
+            ) ?: return
+            val pkg = track.packageName.ifBlank { "unknown" }
             val appName = getAppDisplayName(pkg)
             updateCurrentTrack(track, "MediaSession($appName)")
+            dispatchLiveTitleLyricIfNeeded(resolution, pkg)
         } catch (e: Exception) {
             Log.w(TAG, "onMetadataFrom error: ${e.message}", e)
         }
@@ -1366,6 +1383,14 @@ class MusicRecognitionEngine(private val context: Context) {
                     metadata ?: return
                     val pkg = try { controller.packageName } catch (_: Exception) { "" }
                     val current = _currentTrack.value
+                    if (current != null &&
+                        current.source == MusicSource.KUGOU_NATIVE &&
+                        current.isPlaying &&
+                        pkg == KuGouNativeClient.KUGOU_PACKAGE &&
+                        kuGouClient.isBound
+                    ) {
+                        return
+                    }
 
                     // 多播放器防抢占锁：如果当前已有正在播放的音源，且来自于另一个包名
                     if (current != null && current.isPlaying && current.packageName != pkg) {
@@ -1387,6 +1412,14 @@ class MusicRecognitionEngine(private val context: Context) {
                     val pkg = try { controller.packageName } catch (_: Exception) { "" }
                     val isBt = pkg.contains("bluetooth")
                     val current = _currentTrack.value
+                    if (current != null &&
+                        current.source == MusicSource.KUGOU_NATIVE &&
+                        current.isPlaying &&
+                        pkg == KuGouNativeClient.KUGOU_PACKAGE &&
+                        kuGouClient.isBound
+                    ) {
+                        return
+                    }
 
                     val nowMs = android.os.SystemClock.elapsedRealtime()
                     // 标准 MediaController PlaybackState 中：STATE_PLAYING == 3, STATE_PAUSED == 2
@@ -1506,8 +1539,28 @@ class MusicRecognitionEngine(private val context: Context) {
         }
     }
 
+    private fun dispatchLiveTitleLyricIfNeeded(resolution: TrackIdentityResolution, packageName: String) {
+        if (!resolution.isLiveLyricTitle) return
+        val lyricText = resolution.liveLyricText?.takeIf { it.isNotBlank() } ?: return
+        val active = _currentTrack.value ?: return
+        if (!TrackIdentityAnchor.sameIdentity(active.title, resolution.title)) return
+        if (_liveNotificationLyric.value?.text == lyricText) return
+
+        emitLiveLyricUpdate(
+            NotificationLyric(
+                text = lyricText,
+                packageName = packageName,
+                timestamp = System.currentTimeMillis()
+            )
+        )
+    }
+
     private fun sniffAndDispatchNotificationLyrics(sbn: StatusBarNotification) {
         val notifLyric = NotificationLyricsSniffer.extractLyrics(context, sbn) ?: return
+        emitLiveLyricUpdate(notifLyric)
+    }
+
+    private fun emitLiveLyricUpdate(notifLyric: NotificationLyric) {
         _liveNotificationLyric.value = notifLyric
 
         // 对外发送双兼容歌词广播 (方便其它桌面小组件或服务独立接收)
@@ -1659,9 +1712,29 @@ class MusicRecognitionEngine(private val context: Context) {
         try {
             val currentTrack = _currentTrack.value
             verifyKuGouSyncIfNeeded(currentTrack)
-            val controllers = mediaSessionManager.getActiveSessions(
-                ComponentName(context, NotificationListenerService::class.java)
-            )
+            val comp = ComponentName(context, NotificationListenerService::class.java)
+            val listenerEnabled = try {
+                androidx.core.app.NotificationManagerCompat
+                    .getEnabledListenerPackages(context)
+                    .contains(context.packageName)
+            } catch (_: Exception) {
+                !hasMediaSessionError
+            }
+            val controllers = if (listenerEnabled) {
+                if (hasMediaSessionError) {
+                    hasMediaSessionError = false
+                    try {
+                        pollingHandler?.let { mediaSessionManager.addOnActiveSessionsChangedListener(sessionCallback, comp, it) }
+                    } catch (_: Exception) {}
+                }
+                mediaSessionManager.getActiveSessions(comp)
+            } else {
+                if (!hasMediaSessionError) {
+                    AppLogger.throttledW(TAG, "未开启通知读取使用权，已平滑回退至底层媒体广播与音频流监测兜底", 60_000L)
+                    hasMediaSessionError = true
+                }
+                emptyList()
+            }
             if (controllers.isNotEmpty()) {
                 extractBestTrack(controllers)
                 if (_currentTrack.value == null) {
@@ -1685,8 +1758,8 @@ class MusicRecognitionEngine(private val context: Context) {
                         val now = android.os.SystemClock.elapsedRealtime()
                         if (lastAudioInactiveMs == 0L) {
                             lastAudioInactiveMs = now
-                        } else if (now - lastAudioInactiveMs >= 1200L) {
-                            AppLogger.i(TAG, "🎵 无活跃 MediaSession 且音频流停播，自动收敛为暂停状态")
+                        } else if (now - lastAudioInactiveMs >= 3000L) {
+                            AppLogger.i(TAG, "🎵 无活跃 MediaSession 且音频流停播(${now - lastAudioInactiveMs}ms)，自动收敛为暂停状态")
                             _currentTrack.value = currentTrack.copy(isPlaying = false)
                             lastDetectionSource = "MediaSession-NoSessionAudioInactive"
                         }
@@ -1755,12 +1828,20 @@ class MusicRecognitionEngine(private val context: Context) {
         // 2. 尝试唤醒并连接 Android Automotive A2DP MediaBrowser
         connectA2dpMediaBrowser()
 
-        pollingHandler = Handler(Looper.getMainLooper())
+        val thread = pollingThread?.takeIf { it.isAlive } ?: HandlerThread(
+            "MusicRecognition_Poller",
+            Process.THREAD_PRIORITY_BACKGROUND
+        ).apply {
+            start()
+            pollingThread = this
+        }
+        val bgHandler = Handler(thread.looper)
+        pollingHandler = bgHandler
 
-        // 3. 注册系统 MediaSession 回调
+        // 3. 注册系统 MediaSession 回调 (在后台轮询线程接收 Binder 回调，避免阻塞主线程 UI)
         try {
-            mediaSessionManager.addOnActiveSessionsChangedListener(sessionCallback, comp)
-            AppLogger.d(TAG, "MediaSession listener registered OK")
+            mediaSessionManager.addOnActiveSessionsChangedListener(sessionCallback, comp, bgHandler)
+            AppLogger.d(TAG, "MediaSession listener registered OK (bg looper)")
             hasMediaSessionError = false
         } catch (e: SecurityException) {
             Log.w(TAG, "MediaSession listener registration FAILED (SecurityException). App will rely on polling + Bluetooth broadcasts + notifications.", e)
@@ -1804,7 +1885,10 @@ class MusicRecognitionEngine(private val context: Context) {
         activeCallbacks.clear()
         pollingHandler?.removeCallbacksAndMessages(null)
         pollingHandler = null
+        pollingThread?.quitSafely()
+        pollingThread = null
         hasMediaSessionError = false
+        trackIdentityAnchor.reset()
     }
 
     fun refreshPosition() {
@@ -1887,9 +1971,19 @@ class MusicRecognitionEngine(private val context: Context) {
         return null
     }
 
+    @Volatile
     private var lastForceRefreshTime = 0L
 
     fun forceRefresh() {
+        val bgHandler = pollingHandler
+        if (bgHandler != null && Looper.myLooper() != bgHandler.looper) {
+            bgHandler.post { forceRefreshInternal() }
+            return
+        }
+        forceRefreshInternal()
+    }
+
+    private fun forceRefreshInternal() {
         val now = android.os.SystemClock.elapsedRealtime()
         if (now - lastForceRefreshTime < 600L) {
             return
@@ -1921,7 +2015,7 @@ class MusicRecognitionEngine(private val context: Context) {
                 if (!activeControllers.containsKey(pkg)) {
                     AppLogger.d(TAG, "forceRefresh: registering new controller for $pkg")
                     val callback = createMediaCallback(controller)
-                    try { controller.registerCallback(callback) } catch (_: Exception) {}
+                    registerControllerCallback(controller, callback)
                     activeControllers[pkg] = controller
                     activeCallbacks[pkg] = callback
                 }
@@ -1946,6 +2040,154 @@ class MusicRecognitionEngine(private val context: Context) {
 
     fun getAppDisplayName(packageName: String): String {
         return getCachedAppDisplayName(context, packageName)
+    }
+
+    /**
+     * 判断包名是否属于车机原厂已内置监听方控广播 (com.coagent.intent.action.KEY_CHANGED) 的音源或自身
+     */
+    fun isNativeKeyHandledPackage(packageName: String?): Boolean {
+        val pkg = packageName?.trim()?.lowercase().orEmpty()
+        if (pkg.isEmpty()) return false
+        return pkg == context.packageName.lowercase() ||
+            pkg == "com.chinatsp.music" ||
+            pkg == "com.oushang.radio" ||
+            pkg.startsWith("com.oushang.radio.") ||
+            pkg == "com.chinatsp.phone" ||
+            pkg == "com.chinatsp.hicar" ||
+            pkg == "com.huawei.hicar" ||
+            pkg == "com.chinatsp.iqiyi" ||
+            pkg == "com.qiyi.video.iv" ||
+            pkg == "com.chinatsp.kugoucc" ||
+            pkg == "com.chinatsp.localmedia" ||
+            pkg == "com.android.car.media" ||
+            pkg.contains("bluetooth")
+    }
+
+    /**
+     * 将方向盘上一曲/下一曲指令转发给当前活跃的第三方播放器（并在蓝牙被残留三方焦点遮蔽时补偿转发至蓝牙会话）
+     *
+     * @return 成功触发的目标标识（目标包名或 AudioManagerKeyEvent）；若当前由原厂处理或无可用目标则返回 null
+     */
+    fun dispatchThirdPartyMediaSkip(isNext: Boolean, activeAudioPkg: String? = null): String? {
+        val systemControllers: List<MediaController> = try {
+            mediaSessionManager.getActiveSessions(
+                ComponentName(context, NotificationListenerService::class.java)
+            )
+        } catch (_: SecurityException) {
+            hasMediaSessionError = true
+            activeControllers.values.toList()
+        } catch (_: Exception) {
+            activeControllers.values.toList()
+        }
+
+        // 合并通过 A2dpMediaBrowserService 持有的蓝牙会话等本地已连接控制器（去重，优先系统最新列表）
+        val mergedByPkg = LinkedHashMap<String, MediaController>()
+        (systemControllers + activeControllers.values).forEach { ctrl ->
+            val pkg = try { ctrl.packageName } catch (_: Exception) { "" }
+            if (pkg.isNotBlank() && !mergedByPkg.containsKey(pkg)) {
+                mergedByPkg[pkg] = ctrl
+            }
+        }
+
+        val snapshots = mergedByPkg.values.map { ctrl ->
+            val pkg = try { ctrl.packageName } catch (_: Exception) { "" }
+            val state = try { ctrl.playbackState } catch (_: Exception) { null }
+            val isBt = pkg.contains("bluetooth")
+            val stateCode = state?.state ?: PlaybackState.STATE_NONE
+            val isPlaying = if (isBt) {
+                isBluetoothPlaying(state)
+            } else {
+                stateCode == PlaybackState.STATE_PLAYING || stateCode == PlaybackState.STATE_BUFFERING
+            }
+            val isPaused = if (isBt) {
+                !isPlaying && (isBluetoothExplicitPaused(state) || btPausedOrSuppressed)
+            } else {
+                stateCode == PlaybackState.STATE_PAUSED
+            }
+            SteeringWheelSkipArbitrator.SessionSnapshot(
+                packageName = pkg,
+                isNativeHandled = isNativeKeyHandledPackage(pkg),
+                isBluetooth = isBt,
+                isPlaying = isPlaying,
+                isPaused = isPaused,
+                score = scoreController(ctrl)
+            )
+        }
+
+        val currentTrack = _currentTrack.value
+        val musicActive = try { audioManager.isMusicActive } catch (_: Exception) { false }
+        val decision = SteeringWheelSkipArbitrator.decide(
+            ctx = SteeringWheelSkipArbitrator.SkipContext(
+                activeAudioPkg = activeAudioPkg,
+                currentTrackSource = currentTrack?.source,
+                currentTrackPkg = currentTrack?.packageName,
+                currentTrackIsPlaying = currentTrack?.isPlaying == true,
+                isBtA2dpStreaming = isBtA2dpStreaming,
+                btPausedOrSuppressed = btPausedOrSuppressed,
+                isMusicActive = musicActive,
+                sessions = snapshots
+            ),
+            isNativePackage = ::isNativeKeyHandledPackage
+        )
+
+        val keyCode = if (isNext) KeyEvent.KEYCODE_MEDIA_NEXT else KeyEvent.KEYCODE_MEDIA_PREVIOUS
+        return when (decision) {
+            is SteeringWheelSkipArbitrator.SkipDecision.YieldToNative -> {
+                AppLogger.d(TAG, "方控避让: ${decision.reason} (activeAudioPkg=${activeAudioPkg ?: "none"})")
+                null
+            }
+            is SteeringWheelSkipArbitrator.SkipDecision.TargetSession -> {
+                val targetController = mergedByPkg[decision.packageName] ?: return null
+                val actions = try { targetController.playbackState?.actions ?: 0L } catch (_: Exception) { 0L }
+                val requiredAction = if (isNext) {
+                    PlaybackState.ACTION_SKIP_TO_NEXT
+                } else {
+                    PlaybackState.ACTION_SKIP_TO_PREVIOUS
+                }
+
+                var handledByTransport = false
+                try {
+                    if (isNext) {
+                        targetController.transportControls.skipToNext()
+                    } else {
+                        targetController.transportControls.skipToPrevious()
+                    }
+                    handledByTransport = true
+                } catch (e: Exception) {
+                    AppLogger.w(TAG, "transportControls 切歌失败 (${decision.packageName}): ${e.message}")
+                }
+
+                // 定向往目标 MediaController 补发媒体按键事件，避免调用全局 dispatchMediaKeyEvent 误唤醒蓝牙/其他音源
+                if (!handledByTransport || (actions != 0L && (actions and requiredAction) == 0L)) {
+                    dispatchMediaButtonToController(targetController, keyCode)
+                }
+                decision.packageName
+            }
+            is SteeringWheelSkipArbitrator.SkipDecision.GlobalMediaKeyFallback -> {
+                dispatchStandardMediaKeyEvent(keyCode)
+                decision.targetLabel
+            }
+        }
+    }
+
+    private fun dispatchMediaButtonToController(controller: MediaController, keyCode: Int) {
+        val now = SystemClock.uptimeMillis()
+        try {
+            controller.dispatchMediaButtonEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0))
+            controller.dispatchMediaButtonEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0))
+        } catch (e: Exception) {
+            AppLogger.w(TAG, "controller.dispatchMediaButtonEvent($keyCode) 失败: ${e.message}")
+        }
+    }
+
+    private fun dispatchStandardMediaKeyEvent(keyCode: Int) {
+        val now = SystemClock.uptimeMillis()
+        try {
+            audioManager.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0))
+            audioManager.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0))
+        } catch (e: Exception) {
+            AppLogger.w(TAG, "dispatchMediaKeyEvent($keyCode) 失败: ${e.message}")
+        }
     }
 
     private fun scoreController(controller: MediaController): Long {

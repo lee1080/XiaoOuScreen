@@ -47,5 +47,6 @@ data class SourceSearchItem(
 
 data class SourceLyricResult(
     val lrc: String? = null,
+    val tlyric: String? = null,
     val cover: String? = null
 )

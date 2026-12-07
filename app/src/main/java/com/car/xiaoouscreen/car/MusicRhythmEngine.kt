@@ -10,8 +10,6 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Process
 import android.os.SystemClock
-import androidx.core.graphics.ColorUtils
-import androidx.palette.graphics.Palette
 import com.carlyrics.model.CurrentTrack
 import com.carlyrics.model.LyricLine
 import com.carlyrics.model.LyricWord
@@ -91,6 +89,7 @@ class MusicRhythmEngine(context: Context) {
     var lastExtractedColorIndex: Int = -1
         private set
     private var lastExtractedColorTrackKey: String? = null
+    @Volatile private var lastExtractedCoverUrl: String? = null
     @Volatile private var lastAnalyzedBitmapSignature: Int = 0
     @Volatile private var lastExtractedRgb: Int = 0
     @Volatile private var lastColorApplyTime: Long = 0L
@@ -100,17 +99,26 @@ class MusicRhythmEngine(context: Context) {
 
     fun clearCoverCache() {
         lastCoverBitmapRef = null
+        lastExtractedCoverUrl = null
         lastAnalyzedBitmapSignature = 0
     }
 
     private var workerThread: HandlerThread? = null
     private var workerHandler: Handler? = null
     private val mainDebounceHandler = Handler(android.os.Looper.getMainLooper())
+    @Volatile private var pauseDebounceUntilMs: Long = 0L
     private val pendingStopRunnable = Runnable {
-        if (currentTrack?.isPlaying != true && !isAudioSystemActive() && isRunning) {
+        pauseDebounceUntilMs = 0L
+        val trackPaused = currentTrack?.isPlaying != true
+        if (isRunning && trackPaused && (currentTrack != null || !isAudioSystemActive())) {
             AppLogger.i(TAG, "⏸️ 收到稳定暂停信号 (350ms 防抖确认)，停止律动并恢复基准常亮")
             stop()
         }
+    }
+
+    private fun isInTrackSwitchPauseDebounce(): Boolean {
+        val t = currentTrack ?: return false
+        return !t.isPlaying && t.position <= 1000L && SystemClock.uptimeMillis() < pauseDebounceUntilMs
     }
 
     private val _liveLuminance = MutableStateFlow(0)
@@ -192,7 +200,7 @@ class MusicRhythmEngine(context: Context) {
                     }
 
                     if (!isReallyActive) {
-                        if (isRunning) {
+                        if (isRunning && !isInTrackSwitchPauseDebounce()) {
                             AppLogger.i(TAG, "AudioPlaybackCallback: 系统音频已确认为暂停/停止状态，立即停止律动并恢复常亮")
                             stop()
                         }
@@ -234,6 +242,10 @@ class MusicRhythmEngine(context: Context) {
     @Synchronized
     fun start() {
         if (isRunning || !masterEnabled) return
+        if (!AmbientLightManager.isHardwareAvailable(appContext)) {
+            AppLogger.throttledI(TAG, "当前设备未检测到车载氛围灯硬件/服务，跳过律动高频调度", 60_000L)
+            return
+        }
         // 核心安全检查：当前曲目若明确处于暂停/停止状态，绝不启动律动
         val isTrackExplicitPaused = currentTrack != null && !currentTrack!!.isPlaying
         if (isTrackExplicitPaused) {
@@ -435,14 +447,14 @@ class MusicRhythmEngine(context: Context) {
             return
         }
 
-        val validLines = raw.filter { it.text.isNotBlank() }
+        val validLines = CoverAmbientColorHelper.extractOriginalLyricLinesForRhythm(raw)
         val prev = activeLyricLines
         if (validLines.size == prev.size && validLines.isNotEmpty()) {
             val lastIdx = validLines.size - 1
             val midIdx = validLines.size / 2
-            if (validLines[0].timestamp == prev[0].timestamp && validLines[0].text == prev[0].text &&
-                validLines[midIdx].timestamp == prev[midIdx].timestamp && validLines[midIdx].text == prev[midIdx].text &&
-                validLines[lastIdx].timestamp == prev[lastIdx].timestamp && validLines[lastIdx].text == prev[lastIdx].text
+            if (validLines[0].timestamp == prev[0].timestamp && validLines[0].text == prev[0].text && validLines[0].words.size == prev[0].words.size &&
+                validLines[midIdx].timestamp == prev[midIdx].timestamp && validLines[midIdx].text == prev[midIdx].text && validLines[midIdx].words.size == prev[midIdx].words.size &&
+                validLines[lastIdx].timestamp == prev[lastIdx].timestamp && validLines[lastIdx].text == prev[lastIdx].text && validLines[lastIdx].words.size == prev[lastIdx].words.size
             ) {
                 return
             }
@@ -532,10 +544,10 @@ class MusicRhythmEngine(context: Context) {
         override fun run() {
             if (!isRunning || !masterEnabled) return
 
-            // 核心安全检查：当前音轨或系统音频若非发声中，立即切断并恢复常亮
+            // 核心安全检查：当前音轨或系统音频若非发声中，立即切断并恢复常亮（切歌片头缓冲防抖窗口内暂缓）
             val isTrackExplicitPaused = currentTrack != null && !currentTrack!!.isPlaying
             val isMusicActive = !isTrackExplicitPaused && (currentTrack?.isPlaying == true || isAudioSystemActive())
-            if (!isMusicActive) {
+            if (!isMusicActive && !isInTrackSwitchPauseDebounce()) {
                 AppLogger.i(TAG, "软件律动循环检测到音乐已停止发声，立即停止律动并恢复常亮")
                 stop()
                 return
@@ -780,8 +792,8 @@ class MusicRhythmEngine(context: Context) {
         lastSentLuminance = -1
         lastSentTimeMs = 0L
 
-        // 核心避让安全看门狗：起播时如果原车因历史语音等非通话事件挂起，主动解除抢占恢复小欧屏接管
-        if (AmbientLightManager.isPreempted.value && AmbientLightManager.currentPreemptionReason != "蓝牙电话通话中") {
+        // 核心避让安全看门狗：仅当历史非通话类抢占已超时滞留 (>=6s) 时主动破锁，避免在活跃语音交互期间强抢灯光
+        if (AmbientLightManager.canReclaimOnPlaybackStart()) {
             AppLogger.i(TAG, "起播/恢复播放主动解除历史非通话类抢占，重新接管氛围灯")
             AmbientLightManager.reclaim("起播重新接管")
         }
@@ -807,18 +819,19 @@ class MusicRhythmEngine(context: Context) {
             lastPositionUpdateNano = System.nanoTime()
             if (!isSameTrack) {
                 lastExtractedColorTrackKey = null
+                lastExtractedCoverUrl = null
                 lastExtractedColorIndex = -1
                 lastAnalyzedBitmapSignature = 0
                 hasLoggedEmptyLyrics = false
-                // 新曲目切歌: 尝试预载本地已缓存歌词
+                // 新曲目切歌: 尝试预载本地已缓存原文歌词
                 if (!track.nativeLyrics.isNullOrEmpty()) {
                     setLyricsInternal(track.nativeLyrics)
-                    AppLogger.i(TAG, "🎶 [歌词声学律动] 采用原声音轨自带歌词: ${track.title} (${activeLyricLines.size}行)")
+                    AppLogger.i(TAG, "🎶 [歌词声学律动] 采用原声音轨自带原文歌词: ${track.title} (${activeLyricLines.size}行)")
                 } else {
                     val cached = com.carlyrics.util.LyricsCacheManager.getCachedLyrics(track.title, track.artist)
                     if (cached != null && cached.lines.isNotEmpty()) {
                         setLyricsInternal(cached.lines)
-                        AppLogger.i(TAG, "🎶 [歌词声学律动] 从本地缓存成功预载歌词: ${track.title} (${cached.lines.size}行)")
+                        AppLogger.i(TAG, "🎶 [歌词声学律动] 从本地缓存成功预载原文歌词: ${track.title} (${activeLyricLines.size}行)")
                     } else {
                         setLyricsInternal(emptyList())
                     }
@@ -832,35 +845,48 @@ class MusicRhythmEngine(context: Context) {
         }
 
         if (isNowPlaying) {
+            pauseDebounceUntilMs = 0L
             mainDebounceHandler.removeCallbacks(pendingStopRunnable)
             if (!isRunning) {
                 start()
             }
         } else {
             if (isRunning && (track != null || !isAudioSystemActive())) {
-                // 350ms 防抖缓冲：过滤第三方/原生播放器切歌瞬间的 isPlaying true -> false -> true 抖动，避免律动引擎反复停启与日志刷屏
                 mainDebounceHandler.removeCallbacks(pendingStopRunnable)
-                mainDebounceHandler.postDelayed(pendingStopRunnable, 350L)
+                if ((track?.position ?: 0L) <= 1000L) {
+                    // 350ms 防抖缓冲：仅针对切歌片头 (pos<=1s) 的 isPlaying true -> false -> true 瞬态抖动，避免氛围灯闪停
+                    pauseDebounceUntilMs = SystemClock.uptimeMillis() + 450L
+                    mainDebounceHandler.postDelayed(pendingStopRunnable, 350L)
+                } else {
+                    // 曲中真实暂停 (pos>1s) 保持 0ms 立即停止
+                    pauseDebounceUntilMs = 0L
+                    stop()
+                }
             }
         }
     }
 
     /**
-     * 响应歌曲封面位图加载完成，提取大面积主题基色并下发车机
+     * 响应界面实际展示的歌曲封面位图加载完成，提取主色并下发车机；
+     * 通过 [coverUrl] 保证与屏幕当前显示封面严格一致。
      */
-    fun onCoverLoaded(bitmap: Bitmap?) {
+    fun onCoverLoaded(bitmap: Bitmap?, coverUrl: String? = null) {
         if (!masterEnabled || !colorSyncEnabled) return
         if (bitmap == null || bitmap.isRecycled) return
 
+        val normalizedUrl = coverUrl?.trim()?.takeIf { it.isNotEmpty() }
         val currentTrackKey = currentTrack?.let { "${it.title}|${it.artist}" }
-        // 核心车规原则：同一首歌曲在播放期间，主题色一旦成功提取，全曲锁定！坚决杜绝因封面多分辨率/多音源通知在播放中途反复变色！
+        // 同一首歌曲在同一显示封面上已成功提取主色时直接去重；若显示封面 URL 发生切换（如旧图更新为最终展示封面），允许重新校准颜色
         if (currentTrackKey != null && currentTrackKey == lastExtractedColorTrackKey && lastExtractedColorIndex > 0) {
-            return
+            if (normalizedUrl == null || normalizedUrl == lastExtractedCoverUrl) {
+                return
+            }
         }
 
         val sig = computeBitmapSignature(bitmap)
-        if (sig != 0 && sig == lastAnalyzedBitmapSignature && lastExtractedColorIndex > 0) {
-            // 同一封面位图已提取过，直接忽略，避免重复消耗 CPU 与多次下发
+        if (sig != 0 && sig == lastAnalyzedBitmapSignature && lastExtractedColorIndex > 0 &&
+            (normalizedUrl == null || normalizedUrl == lastExtractedCoverUrl)
+        ) {
             return
         }
 
@@ -871,19 +897,22 @@ class MusicRhythmEngine(context: Context) {
             if (bitmap.isRecycled) return@post
             val curTrackKey = currentTrack?.let { "${it.title}|${it.artist}" }
             if (curTrackKey != null && curTrackKey == lastExtractedColorTrackKey && lastExtractedColorIndex > 0) {
-                return@post
+                if (normalizedUrl == null || normalizedUrl == lastExtractedCoverUrl) {
+                    return@post
+                }
             }
             val currentSig = computeBitmapSignature(bitmap)
-            if (currentSig != 0 && currentSig == lastAnalyzedBitmapSignature && lastExtractedColorIndex > 0) {
+            if (currentSig != 0 && currentSig == lastAnalyzedBitmapSignature && lastExtractedColorIndex > 0 &&
+                (normalizedUrl == null || normalizedUrl == lastExtractedCoverUrl)
+            ) {
                 return@post
             }
 
             var scaledBmp: Bitmap? = null
             try {
-                // 车规级优化：预先缩小至 64x64 极小尺寸进行 Palette 分析，分析速度提升数十倍且保证大面积色彩感知一致
                 scaledBmp = if (bitmap.width > 64 || bitmap.height > 64) {
                     try {
-                        Bitmap.createScaledBitmap(bitmap, 64, 64, false)
+                        Bitmap.createScaledBitmap(bitmap, 64, 64, true)
                     } catch (_: Throwable) {
                         bitmap
                     }
@@ -891,42 +920,40 @@ class MusicRhythmEngine(context: Context) {
                     bitmap
                 }
 
-                val currentScaled = scaledBmp
-                Palette.from(currentScaled).maximumColorCount(24).generate { palette ->
-                    if (currentScaled != bitmap && !currentScaled.isRecycled) {
-                        try { currentScaled.recycle() } catch (_: Throwable) {}
-                    }
-                    if (palette == null) return@generate
-
-                    val curTrackKeyInCallback = currentTrack?.let { "${it.title}|${it.artist}" }
-                    if (curTrackKeyInCallback != null && curTrackKeyInCallback == lastExtractedColorTrackKey && lastExtractedColorIndex > 0) {
-                        return@generate
-                    }
-
-                    // 核心取色逻辑：精准提取感官上的“封面大面积主色”，彻底杜绝因局部细微高艳色点（vibrantSwatch）导致的全图跑偏
-                    val bestRgb = extractDominantAreaColor(palette)
-                    val colorIdx = LightingColor64.getRGBIndex(bestRgb)
-                    val now = SystemClock.uptimeMillis()
-
-                    // 色号完全一致时，静默对齐，坚决不重复刷写 AIDL 与 CAN 总线
-                    if (colorIdx == lastExtractedColorIndex) {
-                        lastAnalyzedBitmapSignature = currentSig
-                        lastExtractedColorTrackKey = curTrackKeyInCallback
-                        _liveColorIndex.value = colorIdx
-                        return@generate
-                    }
-
-                    lastAnalyzedBitmapSignature = currentSig
-                    lastExtractedColorIndex = colorIdx
-                    lastExtractedColorTrackKey = curTrackKeyInCallback
-                    lastExtractedRgb = bestRgb
-                    lastColorApplyTime = now
-                    _liveColorIndex.value = colorIdx
-                    AmbientLightManager.setColorSelector(colorIdx)
-                    AppLogger.i(TAG, "🎨 随歌曲封面提取主色成功: rgb=${Integer.toHexString(bestRgb)}, 映射原厂色号=$colorIdx (已下发原车)")
+                val w = scaledBmp.width
+                val h = scaledBmp.height
+                val pixels = IntArray(w * h)
+                scaledBmp.getPixels(pixels, 0, w, 0, 0, w, h)
+                if (scaledBmp != bitmap && !scaledBmp.isRecycled) {
+                    try { scaledBmp.recycle() } catch (_: Throwable) {}
                 }
+
+                val bestRgb = CoverAmbientColorHelper.extractDominantAmbientRgb(pixels, w, h)
+                val colorIdx = LightingColor64.getRGBIndex(bestRgb)
+                val now = SystemClock.uptimeMillis()
+
+                if (colorIdx == lastExtractedColorIndex) {
+                    lastAnalyzedBitmapSignature = currentSig
+                    lastExtractedColorTrackKey = curTrackKey
+                    lastExtractedCoverUrl = normalizedUrl ?: lastExtractedCoverUrl
+                    _liveColorIndex.value = colorIdx
+                    return@post
+                }
+
+                lastAnalyzedBitmapSignature = currentSig
+                lastExtractedColorIndex = colorIdx
+                lastExtractedColorTrackKey = curTrackKey
+                lastExtractedCoverUrl = normalizedUrl ?: lastExtractedCoverUrl
+                lastExtractedRgb = bestRgb
+                lastColorApplyTime = now
+                _liveColorIndex.value = colorIdx
+                AmbientLightManager.setColorSelector(colorIdx)
+                AppLogger.i(
+                    TAG,
+                    "🎨 随显示封面提取主色成功: rgb=${Integer.toHexString(bestRgb)}, 映射原厂色号=$colorIdx, cover=${normalizedUrl ?: "local"}"
+                )
             } catch (e: Exception) {
-                AppLogger.w(TAG, "Palette 封面取色失败: ${e.message}")
+                AppLogger.w(TAG, "封面取色失败: ${e.message}")
                 if (scaledBmp != null && scaledBmp != bitmap && !scaledBmp.isRecycled) {
                     try { scaledBmp.recycle() } catch (_: Throwable) {}
                 }
@@ -955,45 +982,6 @@ class MusicRhythmEngine(context: Context) {
     }
 
     /**
-     * 从 Palette 中智能提取感官上真正代表封面大面积视觉的主题色
-     * 1. 过滤纯黑 (L < 0.06)、纯白 (L > 0.95)、纯灰 (S < 0.12) 等非彩色
-     * 2. 以像素覆盖面积（population）为主导，结合色彩饱和度（saturation）进行加权择优
-     */
-    private fun extractDominantAreaColor(palette: Palette): Int {
-        val swatches = palette.swatches
-        if (swatches.isEmpty()) {
-            return palette.dominantSwatch?.rgb ?: 0xFF3B44FF.toInt()
-        }
-
-        val hsl = FloatArray(3)
-        var bestSwatch: Palette.Swatch? = null
-        var maxScore = -1f
-
-        for (swatch in swatches) {
-            ColorUtils.colorToHSL(swatch.rgb, hsl)
-            val s = hsl[1]
-            val l = hsl[2]
-
-            // 过滤极暗与极亮无彩色 (氛围灯需有明确光色)
-            if (l < 0.06f || l > 0.95f) continue
-            // 过滤无彩色纯灰 (饱和度过低)
-            if (s < 0.12f) continue
-
-            // 权重评分：以像素覆盖面积（population）为绝对主导，辅以色彩纯度（saturation）适当加权
-            val weight = 0.35f + 0.65f * s
-            val score = swatch.population * weight
-
-            if (score > maxScore) {
-                maxScore = score
-                bestSwatch = swatch
-            }
-        }
-
-        // 若全图均为黑白灰，则回退到 dominantSwatch 或原厂暖白
-        return bestSwatch?.rgb ?: palette.dominantSwatch?.rgb ?: 0xFFFBECAB.toInt()
-    }
-
-    /**
      * 重新应用上一首歌曲封面的提取基色
      */
     fun reapplyLastCoverColor() {
@@ -1005,7 +993,7 @@ class MusicRhythmEngine(context: Context) {
         }
         lastCoverBitmap?.let { bmp ->
             if (!bmp.isRecycled) {
-                onCoverLoaded(bmp)
+                onCoverLoaded(bmp, lastExtractedCoverUrl)
             }
         }
     }

@@ -347,6 +347,13 @@ object PrefsManager {
         get().edit().putBoolean(KEY_SHOW_DEFAULT_CLOCK_WHEN_NO_LYRICS, enabled).apply()
     }
 
+    // ----- 双语/外语歌词显示偏好 (false=原文[默认], true=翻译) -----
+    private const val KEY_PREFER_TRANSLATION_LYRICS = "prefer_translation_lyrics"
+    fun isPreferTranslationLyrics(): Boolean = get().getBoolean(KEY_PREFER_TRANSLATION_LYRICS, false)
+    fun setPreferTranslationLyrics(preferTranslation: Boolean) {
+        get().edit().putBoolean(KEY_PREFER_TRANSLATION_LYRICS, preferTranslation).apply()
+    }
+
     // ----- 最新实况天气场景持久化缓存 (冷启动首帧直接加载，杜绝默认晴朗20°跳变) -----
     private const val KEY_LAST_WEATHER_SCENE_JSON = "key_last_weather_scene_json"
     fun getLastWeatherSceneJson(): String? = get().getString(KEY_LAST_WEATHER_SCENE_JSON, null)
@@ -381,6 +388,16 @@ object PrefsManager {
     fun setXiaoOuSlotC(slotId: String) {
         AppLogger.d(TAG, "setXiaoOuSlotC: $slotId")
         get().edit().putString(KEY_XIAOOU_SLOT_C, slotId).apply()
+    }
+
+    // ----- 萌宠预设选中 ID (默认内置蕾姆) -----
+    private const val KEY_SELECTED_CUTE_PET_ID = "selected_cute_pet_id"
+    fun getSelectedCutePetId(): String {
+        return get().getString(KEY_SELECTED_CUTE_PET_ID, "") ?: ""
+    }
+    fun setSelectedCutePetId(petId: String) {
+        AppLogger.d(TAG, "setSelectedCutePetId: $petId")
+        get().edit().putString(KEY_SELECTED_CUTE_PET_ID, petId).apply()
     }
 
     // ----- 智能场景联动 · 氛围灯音乐同步配置 -----
@@ -435,5 +452,38 @@ object PrefsManager {
     fun isLaneChangeAssistEnabled(): Boolean = get().getBoolean(KEY_LANE_CHANGE_ASSIST_ENABLED, true)
     fun setLaneChangeAssistEnabled(enabled: Boolean) {
         get().edit().putBoolean(KEY_LANE_CHANGE_ASSIST_ENABLED, enabled).apply()
+    }
+
+    // ----- 快捷控制 · 原车方向盘快捷键配置 -----
+    private const val KEY_STEERING_WHEEL_MEDIA_CONTROL_ENABLED = "steering_wheel_media_control_enabled"
+
+    fun isSteeringWheelMediaControlEnabled(): Boolean =
+        get().getBoolean(KEY_STEERING_WHEEL_MEDIA_CONTROL_ENABLED, false)
+
+    fun setSteeringWheelMediaControlEnabled(enabled: Boolean) {
+        get().edit().putBoolean(KEY_STEERING_WHEEL_MEDIA_CONTROL_ENABLED, enabled).apply()
+    }
+
+    // ----- 快捷控制 · 原车加油按键改开关后备箱配置 -----
+    const val OIL_KEY_TRIGGER_SHORT = "short"
+    const val OIL_KEY_TRIGGER_LONG = "long"
+    private const val KEY_OIL_KEY_TRUNK_ENABLED = "oil_key_trunk_enabled"
+    private const val KEY_OIL_KEY_TRIGGER_MODE = "oil_key_trigger_mode"
+
+    fun isOilKeyTrunkEnabled(): Boolean =
+        get().getBoolean(KEY_OIL_KEY_TRUNK_ENABLED, false)
+
+    fun setOilKeyTrunkEnabled(enabled: Boolean) {
+        get().edit().putBoolean(KEY_OIL_KEY_TRUNK_ENABLED, enabled).apply()
+    }
+
+    fun getOilKeyTriggerMode(): String {
+        val raw = get().getString(KEY_OIL_KEY_TRIGGER_MODE, OIL_KEY_TRIGGER_SHORT)
+        return if (raw == OIL_KEY_TRIGGER_LONG) OIL_KEY_TRIGGER_LONG else OIL_KEY_TRIGGER_SHORT
+    }
+
+    fun setOilKeyTriggerMode(mode: String) {
+        val normalized = if (mode == OIL_KEY_TRIGGER_LONG) OIL_KEY_TRIGGER_LONG else OIL_KEY_TRIGGER_SHORT
+        get().edit().putString(KEY_OIL_KEY_TRIGGER_MODE, normalized).apply()
     }
 }

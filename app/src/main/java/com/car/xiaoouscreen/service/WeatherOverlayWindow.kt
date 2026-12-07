@@ -26,6 +26,7 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.TextView
 import com.car.xiaoouscreen.R
+import com.car.xiaoouscreen.car.TirePressureInfo
 import com.car.xiaoouscreen.domain.WeatherSceneConfig
 import com.car.xiaoouscreen.car.CarCallManager
 import com.car.xiaoouscreen.car.CarGearManager
@@ -117,10 +118,12 @@ class WeatherOverlayWindow(
     private var pendingSlotC: XiaoOuSlotType? = null
     private var pendingGear: String? = null
     private var pendingBatteryInfo: CarGearManager.BatteryInfo? = null
+    private var pendingTireInfo: TirePressureInfo? = null
     private var pendingCarOutsideTempC: Float? = null
     private var pendingCarCabinTempC: Float? = null
     private var pendingMotorPowerInfo: CarGearManager.MotorPowerInfo? = null
     private var pendingRpmInfo: CarGearManager.RpmInfo? = null
+    private var pendingVehicleSpeedInfo: CarGearManager.VehicleSpeedInfo? = null
     private var pendingCallInfo: CarCallManager.CallInfo? = null
     private var wasInLyricsBeforeCall: Boolean = false
 
@@ -759,6 +762,13 @@ class WeatherOverlayWindow(
         }
     }
 
+    fun setTireInfo(info: TirePressureInfo) {
+        pendingTireInfo = info
+        autoHideHandler.post {
+            weatherCanvasView?.setTireInfo(info)
+        }
+    }
+
     fun setCarOutsideTempC(tempC: Float?) {
         pendingCarOutsideTempC = tempC
         autoHideHandler.post {
@@ -784,6 +794,13 @@ class WeatherOverlayWindow(
         pendingRpmInfo = info
         autoHideHandler.post {
             weatherCanvasView?.setRpmInfo(info)
+        }
+    }
+
+    fun setVehicleSpeedInfo(info: CarGearManager.VehicleSpeedInfo) {
+        pendingVehicleSpeedInfo = info
+        autoHideHandler.post {
+            weatherCanvasView?.setVehicleSpeedInfo(info)
         }
     }
 
@@ -821,10 +838,12 @@ class WeatherOverlayWindow(
         canvas.setGear(pendingGear ?: gearMgr.getCurrentGear())
         val battery = pendingBatteryInfo ?: gearMgr.getCurrentBatteryInfo()
         canvas.setBatteryInfo(battery)
+        canvas.setTireInfo(pendingTireInfo ?: gearMgr.getCurrentTireInfo())
         canvas.setCarOutsideTempC(pendingCarOutsideTempC ?: gearMgr.getCurrentOutsideTempC())
         canvas.setCarCabinTempC(pendingCarCabinTempC ?: gearMgr.getCurrentCabinTempC())
         canvas.setMotorPowerInfo(pendingMotorPowerInfo ?: gearMgr.getCurrentMotorPowerInfo())
         canvas.setRpmInfo(pendingRpmInfo ?: gearMgr.getCurrentRpmInfo())
+        canvas.setVehicleSpeedInfo(pendingVehicleSpeedInfo ?: gearMgr.getCurrentVehicleSpeedInfo())
         canvas.setLaneChangeAlert(gearMgr.currentLaneChangeAlert)
         canvas.setTurnSignalInfo(gearMgr.currentTurnSignalInfo)
         smartSceneOverlayView?.setLaneChangeAlert(gearMgr.currentLaneChangeAlert)
@@ -882,6 +901,13 @@ class WeatherOverlayWindow(
 
     fun updateLyricsOffsetMs(offsetMs: Long) {
         lyricsContainerView?.getSkin()?.lyricsOffsetMs = offsetMs
+    }
+
+    fun refreshLyricsLanguageMode() {
+        autoHideHandler.post {
+            lyricsContainerView?.refreshLanguageMode()
+            weatherCanvasView?.refreshLanguageMode()
+        }
     }
 
     fun updateLyricsAvoidance(avoid: Boolean) {
@@ -993,7 +1019,9 @@ class WeatherOverlayWindow(
         weatherCanvasView?.onSceneRenderUpdated = null
         lyricsContainerView?.onBackgroundUpdated = null
         weatherCanvasView?.pauseAnimation()
+        weatherCanvasView?.destroy()
         lyricsContainerView?.pause()
+        lyricsContainerView?.destroy()
         bottomLeftGearHudView?.dismiss()
         gearCubeView?.dismiss()
         driveModeView?.dismiss()
@@ -1014,7 +1042,7 @@ class WeatherOverlayWindow(
 
         presentation?.let { p ->
             try {
-                p.dismiss()
+                p.destroy()
             } catch (ignored: Throwable) {}
             presentation = null
         }
@@ -1032,6 +1060,10 @@ class WeatherOverlayWindow(
         isDriveModeActive = false
         currentActiveDriveMode = null
         AppLogger.i(TAG, "小欧副屏宿主窗口已销毁")
+    }
+
+    fun isWindowFocused(): Boolean {
+        return isAttached && (presentation?.window?.decorView?.hasWindowFocus() == true)
     }
 
     /**

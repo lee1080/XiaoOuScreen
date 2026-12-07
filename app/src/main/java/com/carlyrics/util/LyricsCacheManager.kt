@@ -32,6 +32,7 @@ object LyricsCacheManager {
     private const val DEFAULT_MAX_SIZE_MB = 64L
     private const val MIN_MAX_SIZE_MB = 8L
     private const val MAX_MAX_SIZE_MB = 128L
+    private const val LYRICS_CACHE_VERSION = 2
 
     private var appContext: Context? = null
     private lateinit var cacheRoot: File
@@ -216,6 +217,7 @@ object LyricsCacheManager {
         ensureInit()
         try {
             val json = JSONObject().apply {
+                put("cacheVersion", LYRICS_CACHE_VERSION)
                 put("coverUrl", data.coverUrl ?: JSONObject.NULL)
                 put("offset", data.offset)
                 put("sourceName", data.sourceName)
@@ -225,6 +227,9 @@ object LyricsCacheManager {
                         put(JSONObject().apply {
                             put("timestamp", line.timestamp)
                             put("text", line.text)
+                            if (!line.translation.isNullOrBlank()) {
+                                put("translation", line.translation)
+                            }
                             if (line.words.isNotEmpty()) {
                                 put("words", JSONArray().apply {
                                     line.words.forEach { w ->
@@ -353,8 +358,9 @@ object LyricsCacheManager {
     private fun parseLyricData(jsonStr: String): LyricData? {
         return try {
             val obj = JSONObject(jsonStr)
+            val cacheVersion = obj.optInt("cacheVersion", 1)
             val linesArr = obj.getJSONArray("lines")
-            val lines = (0 until linesArr.length()).map { i ->
+            var lines = (0 until linesArr.length()).map { i ->
                 val lineObj = linesArr.getJSONObject(i)
                 val wordsArr = lineObj.optJSONArray("words")
                 val words = if (wordsArr != null) {
@@ -367,15 +373,24 @@ object LyricsCacheManager {
                         )
                     }
                 } else emptyList()
+                val translation = lineObj.optString("translation", "").takeIf { it.isNotBlank() }
                 LyricLine(
                     timestamp = lineObj.getLong("timestamp"),
                     text = lineObj.getString("text"),
-                    words = words
+                    words = words,
+                    translation = translation
                 )
             }
             val coverUrl = if (obj.isNull("coverUrl")) null else obj.getString("coverUrl")
             val sourceName = obj.optString("sourceName", "")
             val rawLrc = if (obj.isNull("rawLrc")) null else obj.optString("rawLrc")
+            // 兼容 v1 旧缓存：若当时将原文与翻译混拼在 rawLrc 中，读取时自动按双轨解析恢复分轨
+            if (cacheVersion < LYRICS_CACHE_VERSION && !rawLrc.isNullOrBlank() && lines.none { !it.translation.isNullOrBlank() }) {
+                val reparsed = com.carlyrics.lyrics.DualTrackLrcParser.parse(rawLrc)
+                if (reparsed.isNotEmpty()) {
+                    lines = reparsed
+                }
+            }
             LyricData(
                 lines = lines,
                 coverUrl = coverUrl,

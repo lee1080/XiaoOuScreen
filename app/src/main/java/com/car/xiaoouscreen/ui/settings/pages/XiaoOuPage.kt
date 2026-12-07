@@ -46,8 +46,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.car.xiaoouscreen.ui.MiniGearPosition
 import com.car.xiaoouscreen.ui.settings.components.NeuButton
-import com.car.xiaoouscreen.ui.settings.components.NeuInfoButton
-import com.car.xiaoouscreen.ui.settings.components.NeuSwitch
+import com.car.xiaoouscreen.ui.settings.components.NeuUniformSwitchCard
 import com.car.xiaoouscreen.ui.settings.components.XiaoOuScreenLayoutBar
 import com.car.xiaoouscreen.ui.settings.model.AnnotationInfo
 import com.car.xiaoouscreen.ui.settings.model.XiaoOuState
@@ -77,6 +76,7 @@ fun XiaoOuPage(
     onCommitSlotA: (XiaoOuSlotType) -> Unit,
     onCommitSlotC: (XiaoOuSlotType) -> Unit,
     onShowInfo: (AnnotationInfo) -> Unit,
+    onShowToast: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var showPositionDialog by remember { mutableStateOf(false) }
@@ -167,9 +167,11 @@ fun XiaoOuPage(
             slotA = state.slotA,
             slotC = state.slotC,
             showAvatar = state.showAvatar,
+            vehicleModelType = state.vehicleModelType,
             onCommitSlotA = onCommitSlotA,
             onCommitSlotC = onCommitSlotC,
-            onShowInfo = onShowInfo
+            onShowInfo = onShowInfo,
+            onShowToast = onShowToast
         )
 
         // 第四行：极客实验室特性 (满足实时背景计算与低开销需求)
@@ -532,65 +534,14 @@ private fun XiaoOuUniformCard(
     modifier: Modifier = Modifier,
     actionButton: (@Composable () -> Unit)? = null
 ) {
-    Box(
-        modifier = modifier
-            .fillMaxWidth()
-            .height(116.dp)
-            .neuCard(cornerRadius = 16.dp)
-            .padding(16.dp)
-    ) {
-        Column(
-            modifier = Modifier.fillMaxSize(),
-            verticalArrangement = Arrangement.SpaceBetween
-        ) {
-            // 顶部：标题 + ? 按钮 + NeuSwitch
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Text(
-                        text = title,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = NeuColors.TextPrimary
-                    )
-                    NeuInfoButton(
-                        info = info,
-                        onShowInfo = onShowInfo
-                    )
-                }
-
-                NeuSwitch(
-                    checked = checked,
-                    onCheckedChange = onCheckedChange
-                )
-            }
-
-            // 底部：说明文本 + 动作按钮 (若有)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = desc,
-                    fontSize = 11.sp,
-                    color = NeuColors.TextSecondary,
-                    lineHeight = 15.sp,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier
-                        .weight(1f)
-                        .padding(end = if (actionButton != null) 8.dp else 0.dp)
-                )
-
-                actionButton?.invoke()
-            }
-        }
-    }
+    NeuUniformSwitchCard(
+        title = title,
+        desc = desc,
+        checked = checked,
+        onCheckedChange = onCheckedChange,
+        info = info,
+        onShowInfo = onShowInfo,
+        modifier = modifier,
+        actionButton = actionButton
+    )
 }

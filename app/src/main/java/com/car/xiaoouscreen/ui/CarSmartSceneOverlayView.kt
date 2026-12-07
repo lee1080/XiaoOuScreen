@@ -341,8 +341,18 @@ class CarSmartSceneOverlayView @JvmOverloads constructor(
 
         canvas.restore()
 
-        // 保持 60fps 丝滑动画
-        postInvalidateOnAnimation()
+        // 按场景按需调度帧率：转向灯闪烁/淡入淡出过渡期及2级高危变道保持流畅动画；
+        // 若仅有1级温和呼吸脉冲或转向常亮稳态，降频至 ~30fps 减少车机 GPU 合成唤醒
+        val turnSettling = hasTurnSignal && (
+            currentTurnSignalInfo.isHazard ||
+                (leftTurnAlpha > 0.005f && leftTurnAlpha < 0.995f) ||
+                (rightTurnAlpha > 0.005f && rightTurnAlpha < 0.995f)
+            )
+        if (turnSettling) {
+            postInvalidateOnAnimation()
+        } else {
+            postInvalidateDelayed(33L)
+        }
     }
 
     /**

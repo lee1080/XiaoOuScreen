@@ -1,7 +1,7 @@
 /**
  * @name GD Studio (聚合源)
  * @id gdstudio_proxy
- * @version 1.0.6
+ * @version 1.0.7
  * @author Community
  * @description 第三方聚合 API 备用源，覆盖网易云等全平台聚合检索；支持常见中英文曲名/艺人别名补搜与纯音乐过滤。
  */
@@ -150,10 +150,14 @@ function getLyrics(id) {
     try {
         var data = JSON.parse(resp);
         var lrc = data.lyric || "";
+        var tlyric = data.tlyric || "";
         if (!lrc) return null;
 
         if (lrc.indexOf("暂无歌词") !== -1 || lrc.indexOf("纯音乐，请欣赏") !== -1) {
             lrc = "";
+        }
+        if (tlyric && (tlyric.indexOf("暂无歌词") !== -1 || tlyric.indexOf("纯音乐，请欣赏") !== -1 || tlyric.indexOf("[") === -1)) {
+            tlyric = "";
         }
 
         var cover = null;
@@ -171,6 +175,7 @@ function getLyrics(id) {
 
         return {
             lrc: lrc,
+            tlyric: tlyric ? tlyric.trim() : null,
             cover: cover
         };
     } catch (e) {

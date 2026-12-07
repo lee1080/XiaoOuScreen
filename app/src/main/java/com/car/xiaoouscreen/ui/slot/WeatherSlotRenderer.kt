@@ -3,116 +3,211 @@ package com.car.xiaoouscreen.ui.slot
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.text.TextPaint
 import android.text.TextUtils
 import androidx.annotation.ColorInt
 import androidx.core.graphics.ColorUtils
 import com.car.xiaoouscreen.domain.WeatherSceneConfig
+import com.car.xiaoouscreen.ui.CanvasRenderUtils
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /**
- * 天气信息模块渲染器 (支持 A 区域与 C 区域无差别自适应居中渲染，严格零 GC)
+ * 天气信息双温对比渲染器（严格零 GC，适配 A / C 对称 405×384 安全区域）
  *
- * 复用原小欧屏左侧信息枢纽全部视觉规范：
- * - 歌词模式上方小时间（72px）
- * - 实时温度大字（72px -> 62px）+ 天气主标 + 风速/体感温副标
- * - 日期与星期
- * - 实时环境感知舒适度（随温度变色）或分钟级降水预警（安全右边界保护防越界）
+ * 精简大字对比排版，提高行车场景远距离可读性：
+ * - 顶行信息：左 `[云] 车外·天气 风向风级 体感温度`，右 `[车] 座舱`（`20f` 放大高对比）；
+ * - 中央焦点：左右中轴对称大字温度（`86f / 78f`）+ 中央纯温差胶囊（`+12°` / `-5°` / `0°` / `--°`）；
+ * - 底部感知：`日期简写 周X | 舱内 · <状态>`（按座舱实测温度判定，或分钟级降水预警）；
+ * - 音乐模式顶部展示小时间（`70f`），无音乐 / 大时钟模式自动隐藏并垂直居中放大呈现。
  */
 class WeatherSlotRenderer : XiaoOuSlotRenderer {
 
     override val type: XiaoOuSlotType = XiaoOuSlotType.WEATHER
 
-    private data class ComfortLevel(val statusText: String, @ColorInt val color: Int)
+    companion object {
+        private const val CONTENT_WIDTH = 384f
+        private const val HEADER_BASE_SIZE = 20f
+        private const val HEADER_MID_SIZE = 18.5f
+        private const val HEADER_COMPACT_SIZE = 16.5f
+        private const val BOTTOM_DATE_SIZE = 23.5f
+        private const val BOTTOM_STATUS_SIZE = 22.5f
+        private const val BOTTOM_COMPACT_SIZE = 19.5f
+    }
+
+    private data class ThermalComfort(
+        val label: String,
+        @ColorInt val color: Int
+    )
+
+    private val comfortExtremeCold = ThermalComfort("极冷", Color.parseColor("#38BDF8"))
+    private val comfortCold = ThermalComfort("偏冷", Color.parseColor("#60A5FA"))
+    private val comfortCool = ThermalComfort("微凉", Color.parseColor("#2DD4BF"))
+    private val comfortNice = ThermalComfort("适宜", Color.parseColor("#34D399"))
+    private val comfortWarm = ThermalComfort("偏暖", Color.parseColor("#FBBF24"))
+    private val comfortHot = ThermalComfort("偏热", Color.parseColor("#FB923C"))
+    private val comfortExtremeHot = ThermalComfort("酷热", Color.parseColor("#F87171"))
+    private val comfortWaiting = ThermalComfort("待接入", Color.parseColor("#94A3B8"))
+
+    private val colorLightningGlow = Color.parseColor("#F0ABFC")
+    private val colorNeutralPill = Color.parseColor("#94A3B8")
+    private val colorEqualPill = Color.parseColor("#34D399")
+    private val colorDividerLine = Color.WHITE
+    private val colorDateSep = Color.parseColor("#94A3B8")
 
     private val smallTimePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        textSize = 72f
+        textSize = 70f
         typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
         textAlign = Paint.Align.LEFT
         color = Color.WHITE
     }
 
-    private val tempNumPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        textSize = 72f
-        typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
+    private val headerPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        textSize = HEADER_BASE_SIZE
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        textAlign = Paint.Align.LEFT
+        color = Color.parseColor("#E2E8F0")
+    }
+
+    private val headerRightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textSize = HEADER_BASE_SIZE
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        textAlign = Paint.Align.LEFT
+        color = Color.parseColor("#E2E8F0")
+    }
+
+    private val tempBigPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textSize = 86f
+        typeface = Typeface.create("sans-serif", Typeface.NORMAL)
         textAlign = Paint.Align.LEFT
         color = Color.WHITE
     }
 
-    private val weatherLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        textSize = 28f
+    private val pillTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textSize = 18.5f
+        typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+        textAlign = Paint.Align.CENTER
+        color = Color.WHITE
+    }
+
+    private val datePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textSize = BOTTOM_DATE_SIZE
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        letterSpacing = 0.01f
         textAlign = Paint.Align.LEFT
         color = Color.WHITE
     }
 
-    private val weatherSubPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        textSize = 20f
+    private val bottomSubPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        textSize = BOTTOM_STATUS_SIZE
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        letterSpacing = 0.02f
+        letterSpacing = 0.01f
         textAlign = Paint.Align.LEFT
         color = Color.parseColor("#F1F5F9")
     }
 
-    private val dateLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        textSize = 24f
-        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        letterSpacing = 0.04f
-        textAlign = Paint.Align.LEFT
-        color = Color.WHITE
-    }
-
-    private val dateSubPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-        textSize = 21f
-        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        letterSpacing = 0.03f
-        textAlign = Paint.Align.LEFT
-        color = Color.parseColor("#F8FAFC")
-    }
-
-    private val comfortLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        textSize = 21f
+    private val bottomComfortPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textSize = BOTTOM_STATUS_SIZE
         typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-        letterSpacing = 0.03f
+        letterSpacing = 0.01f
         textAlign = Paint.Align.LEFT
+        color = comfortNice.color
     }
 
-    // 预缓存舒适度枚举实例，彻底避免测量时反复 new 对象
-    private val comfortExtremeCold = ComfortLevel("极冷", Color.parseColor("#38BDF8"))
-    private val comfortCold = ComfortLevel("冷", Color.parseColor("#7DD3FC"))
-    private val comfortCool = ComfortLevel("微凉", Color.parseColor("#5EEAD4"))
-    private val comfortNice = ComfortLevel("舒适", Color.parseColor("#4ADE80"))
-    private val comfortWarm = ComfortLevel("温热", Color.parseColor("#FBBF24"))
-    private val comfortHot = ComfortLevel("燥热", Color.parseColor("#FB923C"))
-    private val comfortExtremeHot = ComfortLevel("酷热", Color.parseColor("#F87171"))
+    private val iconStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.75f
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+        color = Color.parseColor("#CBD5E1")
+    }
 
-    private val colorLightningGlow = Color.parseColor("#F0ABFC")
+    private val pillBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
 
-    // 文字与测量宽度零 GC 缓存
-    private var cachedHudTempText = ""
-    private var cachedHudWeatherText = ""
-    private var cachedHudSubInfoText = ""
-    private var cachedHudRainText = ""
-    private val cachedHudPrefixText = "实时环境感知 · "
-    private var cachedHudComfort: ComfortLevel = comfortNice
-    private var cachedHudHasValidRainAlert = false
-    private var cachedHudWeatherWidth = 0f
-    private var cachedHudSubInfoWidth = 0f
-    private var cachedHudPrefixWidth = 0f
-    private var cachedHudComfortWidth = 0f
-    private var cachedHudNoteWidth = 0f
-    private var cachedHudDateWidth = 0f
-    private var lastMeasuredDateStr = ""
-    private var lastMeasuredConfig: WeatherSceneConfig? = null
+    private val pillBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.25f
+    }
+
+    private val dividerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1f
+        color = colorDividerLine
+    }
+
+    private val pillRect = RectF()
+    private val tempBounds = Rect()
+
+    // 预构建轻量矢量图标 Path（绘制阶段仅 translate + scale，零内存分配）
+    private val cloudIconPath = Path().apply {
+        moveTo(3.5f, 0f)
+        lineTo(13.0f, 0f)
+        cubicTo(15.2f, 0f, 16.5f, -1.3f, 16.5f, -3.2f)
+        cubicTo(16.5f, -4.9f, 15.2f, -6.2f, 13.4f, -6.3f)
+        cubicTo(13.0f, -8.8f, 10.9f, -10.5f, 8.4f, -10.5f)
+        cubicTo(6.1f, -10.5f, 4.2f, -8.9f, 3.8f, -6.6f)
+        cubicTo(1.7f, -6.5f, 0.2f, -5.0f, 0.2f, -3.2f)
+        cubicTo(0.2f, -1.4f, 1.6f, 0f, 3.5f, 0f)
+        close()
+    }
+
+    private val carIconPath = Path().apply {
+        moveTo(1.5f, -2.2f)
+        lineTo(1.5f, -4.2f)
+        lineTo(4.0f, -4.6f)
+        lineTo(6.5f, -7.8f)
+        lineTo(12.2f, -7.8f)
+        lineTo(14.8f, -4.6f)
+        lineTo(16.8f, -4.0f)
+        lineTo(17.2f, -2.2f)
+        close()
+    }
+
+    // 零 GC 字符串与测量宽度缓存
+    private var lastConfig: WeatherSceneConfig? = null
+    private var lastOutsideTempC = Float.NaN
+    private var lastCabinTempC = Float.NaN
+    private var lastDateStr = ""
     private var dataDirty = true
 
-    // 降水预警截断结果缓存（避免每帧 ellipsize 分配 CharSequence）
-    private var cachedRainEllipsizeSource = ""
-    private var cachedRainMaxWidth = -1f
-    private var cachedRainTextToDraw = ""
-    private var cachedRainTextSize = 21f
+    private var cachedOutsideHeaderText = "车外·--"
+    private var cachedOutsideHeaderSize = HEADER_BASE_SIZE
+    private val cachedCabinHeaderText = "座舱"
+    private var cachedCabinHeaderWidth = headerRightPaint.measureText(cachedCabinHeaderText)
 
-    private var lastLeftAnchorX = 185f
+    private var cachedOutsideTempText = "--°"
+    private var cachedCabinTempText = "\u2013\u2013°"
+    private var cachedCabinValueColor = comfortWaiting.color
+
+    private var cachedDeltaText = "--°"
+    @ColorInt
+    private var cachedDeltaColor = colorNeutralPill
+    private var cachedDeltaTextWidth = pillTextPaint.measureText(cachedDeltaText)
+
+    private var cachedOutsideComfort: ThermalComfort = comfortNice
+    private var cachedCabinComfort: ThermalComfort = comfortWaiting
+    private var cachedHasCabinTemp = false
+
+    private var cachedDisplayDateStr = ""
+    private var cachedDateWidth = 0f
+    private val cachedDateSepText = " | "
+    private val cachedDateSepWidth = bottomSubPaint.measureText(cachedDateSepText)
+    private val cachedBottomPrefixText = "舱内 · "
+    private val cachedBottomPrefixWidth = bottomSubPaint.measureText(cachedBottomPrefixText)
+
+    private var cachedHasValidRainAlert = false
+    private var cachedRainSourceText = ""
+    private var cachedRainMaxWidth = -1f
+    private var cachedRainDrawText = ""
+    private var cachedRainTextSize = BOTTOM_STATUS_SIZE
+
+    private var lastLeftAnchorX = 140.5f
 
     override fun invalidateData() {
         dataDirty = true
@@ -120,40 +215,114 @@ class WeatherSlotRenderer : XiaoOuSlotRenderer {
 
     override fun getLastLeftAnchorX(): Float = lastLeftAnchorX
 
-    private fun getComfortLevel(temp: Float): ComfortLevel {
+    private fun comfortForTemp(temp: Float): ThermalComfort {
         return when {
             temp < 0f -> comfortExtremeCold
             temp < 10f -> comfortCold
             temp < 18f -> comfortCool
-            temp <= 24f -> comfortNice
-            temp <= 28f -> comfortWarm
-            temp <= 33f -> comfortHot
+            temp <= 26f -> comfortNice
+            temp <= 31f -> comfortWarm
+            temp <= 35f -> comfortHot
             else -> comfortExtremeHot
         }
     }
 
-    private fun updateHudTextCacheIfNeeded(ctx: XiaoOuSlotRenderContext) {
+    private fun updateCacheIfNeeded(ctx: XiaoOuSlotRenderContext) {
         val cfg = ctx.currentConfig
-        if (dataDirty || lastMeasuredConfig !== cfg) {
+        val outsideTemp = ctx.carOutsideTempC ?: cfg.temperatureCelsius
+        val cabinTemp = ctx.carCabinTempC
+        val cabinVal = cabinTemp ?: Float.NaN
+        val outsideChanged = !outsideTemp.isNaN() && outsideTemp != lastOutsideTempC
+        val cabinChanged = (cabinVal.isNaN() != lastCabinTempC.isNaN()) ||
+            (!cabinVal.isNaN() && cabinVal != lastCabinTempC)
+
+        if (dataDirty || lastConfig !== cfg || outsideChanged || cabinChanged) {
             dataDirty = false
-            lastMeasuredConfig = cfg
-            cachedHudTempText = "${cfg.temperatureCelsius.toInt()}°"
-            cachedHudWeatherText = cfg.weatherDescription
-            val windDir = cfg.windDirectionText
-            val windScale = cfg.windScaleText
-            cachedHudSubInfoText = if (windScale.isNotBlank()) {
-                "$windDir $windScale · 体感 ${cfg.feelsLikeCelsius.toInt()}°"
+            lastConfig = cfg
+            lastOutsideTempC = outsideTemp
+            lastCabinTempC = cabinVal
+
+            val outsideInt = outsideTemp.roundToInt()
+            cachedOutsideComfort = comfortForTemp(outsideTemp)
+            cachedOutsideTempText = "${outsideInt}°"
+
+            cachedHasCabinTemp = cabinTemp != null && !cabinTemp.isNaN() && !cabinTemp.isInfinite()
+            if (cachedHasCabinTemp && cabinTemp != null) {
+                val cabinInt = cabinTemp.roundToInt()
+                val deltaInt = cabinInt - outsideInt
+                cachedCabinComfort = comfortForTemp(cabinTemp)
+                cachedCabinTempText = "${cabinInt}°"
+                cachedCabinValueColor = if (cachedCabinComfort == comfortNice) {
+                    Color.WHITE
+                } else {
+                    cachedCabinComfort.color
+                }
+                when {
+                    deltaInt > 0 -> {
+                        cachedDeltaText = "+${deltaInt}°"
+                        cachedDeltaColor = if (cachedCabinComfort == comfortNice) comfortWarm.color else cachedCabinComfort.color
+                    }
+                    deltaInt < 0 -> {
+                        cachedDeltaText = "${deltaInt}°"
+                        cachedDeltaColor = if (cachedCabinComfort == comfortNice) comfortCold.color else cachedCabinComfort.color
+                    }
+                    else -> {
+                        cachedDeltaText = "0°"
+                        cachedDeltaColor = colorEqualPill
+                    }
+                }
             } else {
-                "风速 ${cfg.windSpeedKmh.toInt()} km/h · 优"
+                cachedCabinComfort = comfortWaiting
+                cachedCabinTempText = "\u2013\u2013°"
+                cachedCabinValueColor = comfortWaiting.color
+                cachedDeltaText = "--°"
+                cachedDeltaColor = colorNeutralPill
             }
-            cachedHudComfort = getComfortLevel(cfg.temperatureCelsius)
+
+            cachedDeltaTextWidth = pillTextPaint.measureText(cachedDeltaText)
+
+            // 精简左侧顶行文案并尽可能维持 20f 放大字号：车外·天气 风向风级 体感X°
+            val weatherDesc = cfg.weatherDescription.ifBlank { "未知" }
+            val windDir = cfg.windDirectionText.trim()
+            val windScale = cfg.windScaleText.trim()
+            val windSummary = if (windScale.isNotBlank()) {
+                "$windDir$windScale"
+            } else {
+                "${cfg.windSpeedKmh.roundToInt()}km/h"
+            }
+            val rawHeader = "车外·$weatherDesc $windSummary 体感${cfg.feelsLikeCelsius.roundToInt()}°"
+            val rightTotalWidth = 26f + cachedCabinHeaderWidth
+            val maxLeftWidth = (CONTENT_WIDTH - rightTotalWidth - 26f - 12f).coerceAtLeast(180f)
+
+            headerPaint.textSize = HEADER_BASE_SIZE
+            if (headerPaint.measureText(rawHeader) <= maxLeftWidth) {
+                cachedOutsideHeaderText = rawHeader
+                cachedOutsideHeaderSize = HEADER_BASE_SIZE
+            } else {
+                headerPaint.textSize = HEADER_MID_SIZE
+                if (headerPaint.measureText(rawHeader) <= maxLeftWidth) {
+                    cachedOutsideHeaderText = rawHeader
+                    cachedOutsideHeaderSize = HEADER_MID_SIZE
+                } else {
+                    headerPaint.textSize = HEADER_COMPACT_SIZE
+                    cachedOutsideHeaderSize = HEADER_COMPACT_SIZE
+                    cachedOutsideHeaderText = if (headerPaint.measureText(rawHeader) <= maxLeftWidth) {
+                        rawHeader
+                    } else {
+                        TextUtils.ellipsize(rawHeader, headerPaint, maxLeftWidth, TextUtils.TruncateAt.END)
+                            .toString()
+                    }
+                }
+            }
+            headerPaint.textSize = HEADER_BASE_SIZE
+
             val rawSummary = cfg.minuteRainSummary
-            cachedHudHasValidRainAlert = cfg.isMinuteRainActive &&
+            cachedHasValidRainAlert = cfg.isMinuteRainActive &&
                 !rawSummary.isNullOrBlank() &&
                 !rawSummary.contains("无降水") &&
                 !rawSummary.contains("没有降水")
             val summaryText = rawSummary.orEmpty().trim()
-            cachedHudRainText = if (cachedHudHasValidRainAlert) {
+            cachedRainSourceText = if (cachedHasValidRainAlert) {
                 if (summaryText.startsWith("🌧️") || summaryText.startsWith("🌧")) {
                     summaryText
                 } else {
@@ -162,17 +331,14 @@ class WeatherSlotRenderer : XiaoOuSlotRenderer {
             } else {
                 ""
             }
-
-            cachedHudWeatherWidth = weatherLabelPaint.measureText(cachedHudWeatherText)
-            cachedHudSubInfoWidth = weatherSubPaint.measureText(cachedHudSubInfoText)
-            cachedHudPrefixWidth = dateSubPaint.measureText(cachedHudPrefixText)
-            cachedHudComfortWidth = comfortLabelPaint.measureText(cachedHudComfort.statusText)
-            cachedHudNoteWidth = cachedHudPrefixWidth + cachedHudComfortWidth
-            cachedRainEllipsizeSource = ""
+            cachedRainMaxWidth = -1f
         }
-        if (ctx.dateStr != lastMeasuredDateStr) {
-            lastMeasuredDateStr = ctx.dateStr
-            cachedHudDateWidth = dateLabelPaint.measureText(ctx.dateStr)
+
+        if (ctx.dateStr != lastDateStr) {
+            lastDateStr = ctx.dateStr
+            cachedDisplayDateStr = ctx.dateStr.replace("星期", "周")
+            cachedDateWidth = datePaint.measureText(cachedDisplayDateStr)
+            cachedRainMaxWidth = -1f
         }
     }
 
@@ -185,136 +351,270 @@ class WeatherSlotRenderer : XiaoOuSlotRenderer {
         val clampedAlpha = alphaFactor.coerceIn(0f, 1f)
         if (clampedAlpha <= 0.005f) return
 
-        updateHudTextCacheIfNeeded(ctx)
+        updateCacheIfNeeded(ctx)
 
-        val lyricsP = if (ctx.showSmallTimeInWeatherSlot) ctx.lyricsModeProgress else 0f
+        val lyricsP = if (ctx.showSmallTimeInWeatherSlot) ctx.lyricsModeProgress.coerceIn(0f, 1f) else 0f
+        val contentLeft = (region.centerX - CONTENT_WIDTH * 0.5f).coerceAtLeast(region.leftX + 10f)
+        val contentRight = (contentLeft + CONTENT_WIDTH).coerceAtMost(region.rightX - 10f)
+        val contentCenterX = (contentLeft + contentRight) * 0.5f
+        lastLeftAnchorX = contentLeft
 
-        // 1. 动态自适应字号：大时钟模式 72px，歌词模式 62px
-        tempNumPaint.textSize = lerp(72f, 62f, lyricsP)
+        // 取消进度条后垂直空间大幅释放：3~4 行高对比放大排版，底部避让 Y = 314f 档位岛
+        val timeBaselineY = 102f
+        val headerBaselineY = lerp(114f, 142f, lyricsP)
+        val tempTextSize = lerp(86f, 78f, lyricsP)
+        val tempBaselineY = lerp(210f, 228f, lyricsP)
+        val bottomBaselineY = lerp(274f, 286f, lyricsP)
 
-        // 2. 测量各行宽度并构建矩形组合 (Bounding Box)
-        val timeWidth = if (lyricsP > 0.005f) smallTimePaint.measureText(ctx.timeStr) else 0f
-        val tempWidth = tempNumPaint.measureText(cachedHudTempText)
-        val row2Width = tempWidth + 14f + maxOf(cachedHudWeatherWidth, cachedHudSubInfoWidth)
-        val dateWidth = cachedHudDateWidth
-        val noteWidth = cachedHudNoteWidth
-
-        val idleBlockWidth = maxOf(row2Width, dateWidth, noteWidth)
-        val lyricsBlockWidth = maxOf(timeWidth, row2Width, dateWidth, noteWidth)
-        val blockWidth = lerp(idleBlockWidth, lyricsBlockWidth, lyricsP)
-
-        // 3. 在对应区域 [region.leftX, region.rightX] 内水平居中，严格防止越出安全边界
-        val rawStartX = region.leftX + (region.width - blockWidth) * 0.5f
-        val hudStartX = rawStartX.coerceAtLeast(region.leftX + 8f)
-        lastLeftAnchorX = hudStartX
-
-        // 4. 垂直布局计算
-        val timeBaselineY = 112f
-        val tempBaselineY = lerp(178f, 206f, lyricsP)
-        val dateBaselineY = lerp(226f, 256f, lyricsP)
-        val noteBaselineY = lerp(266f, 296f, lyricsP)
-
-        // 0. 歌词模式小时间
+        // 0. 音乐模式顶部小时间（大时钟模式下完全隐藏）
         if (lyricsP > 0.005f) {
-            val targetTextColor = ctx.currentConfig.clockTextColor
-            val targetGlowColor = ctx.currentConfig.clockGlowColor
-            val targetGlowRadius = ctx.currentConfig.clockGlowRadius
-            val textColor = ColorUtils.blendARGB(ctx.previousConfig.clockTextColor, targetTextColor, ctx.transitionProgress.coerceIn(0f, 1f))
-            val glowColor = ColorUtils.blendARGB(ctx.previousConfig.clockGlowColor, targetGlowColor, ctx.transitionProgress.coerceIn(0f, 1f))
-            val finalTextColor = if (ctx.lightningActive && ctx.lightningIntensity > 0.35f) Color.WHITE else textColor
-            val finalGlowColor = if (ctx.lightningActive) colorLightningGlow else glowColor
-
-            val alphaInt = (lyricsP.coerceIn(0f, 1f) * 255f * clampedAlpha).toInt()
-            smallTimePaint.color = finalTextColor
-            val glowAlphaInt = (Color.alpha(finalGlowColor) * lyricsP * clampedAlpha).toInt().coerceIn(0, 255)
-            if (glowAlphaInt > 0 && targetGlowRadius > 0.5f) {
-                com.car.xiaoouscreen.ui.CanvasRenderUtils.drawTextWithHaloAndShadow(
-                    canvas, ctx.timeStr, hudStartX, timeBaselineY, smallTimePaint,
-                    alphaInt, finalGlowColor, glowAlphaInt, dyGlow = 2f
-                )
-            } else {
-                smallTimePaint.alpha = alphaInt
-                canvas.drawText(ctx.timeStr, hudStartX, timeBaselineY, smallTimePaint)
-            }
+            drawSmallTime(canvas, ctx, contentLeft, timeBaselineY, lyricsP, clampedAlpha)
         }
 
-        // 1. 温度数值
-        val tAlpha = (255 * clampedAlpha).toInt()
-        com.car.xiaoouscreen.ui.CanvasRenderUtils.drawTextWithSoftShadow(
-            canvas, cachedHudTempText, hudStartX, tempBaselineY,
-            tempNumPaint, tAlpha, 0f, 2f, 160
+        // 1. 顶行放大精简信息：[云] 车外·阴天 东北风3级 体感15°     [车] 座舱
+        drawHeaderRow(canvas, contentLeft, contentRight, headerBaselineY, clampedAlpha)
+
+        // 2. 中轴对称大号双温 + 紧凑纯温差胶囊（+12° / --°）
+        drawTemperaturesAndDelta(
+            canvas = canvas,
+            leftX = contentLeft,
+            rightX = contentRight,
+            centerX = contentCenterX,
+            baselineY = tempBaselineY,
+            tempSize = tempTextSize,
+            lyricsP = lyricsP,
+            clampedAlpha = clampedAlpha
         )
 
-        // 2. 天气主标签
-        val weatherX = hudStartX + tempWidth + 14f
-        val wlAlpha = (255 * clampedAlpha).toInt()
-        com.car.xiaoouscreen.ui.CanvasRenderUtils.drawTextWithSoftShadow(
-            canvas, cachedHudWeatherText, weatherX, tempBaselineY - 28f,
-            weatherLabelPaint, wlAlpha, 0f, 2f, 180
+        // 3. 底部放大日期与座舱环境感知：12月07日 周一 | 舱内 · <状态>
+        drawBottomRow(canvas, contentLeft, contentRight, bottomBaselineY, clampedAlpha)
+    }
+
+    private fun drawSmallTime(
+        canvas: Canvas,
+        ctx: XiaoOuSlotRenderContext,
+        leftX: Float,
+        baselineY: Float,
+        lyricsP: Float,
+        clampedAlpha: Float
+    ) {
+        val tProgress = ctx.transitionProgress.coerceIn(0f, 1f)
+        val textColor = ColorUtils.blendARGB(
+            ctx.previousConfig.clockTextColor,
+            ctx.currentConfig.clockTextColor,
+            tProgress
+        )
+        val glowColor = ColorUtils.blendARGB(
+            ctx.previousConfig.clockGlowColor,
+            ctx.currentConfig.clockGlowColor,
+            tProgress
+        )
+        val finalTextColor = if (ctx.lightningActive && ctx.lightningIntensity > 0.35f) Color.WHITE else textColor
+        val finalGlowColor = if (ctx.lightningActive) colorLightningGlow else glowColor
+
+        val alphaInt = (lyricsP * 255f * clampedAlpha).toInt().coerceIn(0, 255)
+        smallTimePaint.color = finalTextColor
+        val glowAlphaInt = (Color.alpha(finalGlowColor) * lyricsP * clampedAlpha).toInt().coerceIn(0, 255)
+        if (glowAlphaInt > 0 && ctx.currentConfig.clockGlowRadius > 0.5f) {
+            CanvasRenderUtils.drawTextWithHaloAndShadow(
+                canvas, ctx.timeStr, leftX, baselineY, smallTimePaint,
+                alphaInt, finalGlowColor, glowAlphaInt, dyGlow = 2f
+            )
+        } else {
+            CanvasRenderUtils.drawTextWithSoftShadow(
+                canvas, ctx.timeStr, leftX, baselineY, smallTimePaint,
+                alphaInt, 0f, 2f, 175
+            )
+        }
+    }
+
+    private fun drawHeaderRow(
+        canvas: Canvas,
+        leftX: Float,
+        rightX: Float,
+        baselineY: Float,
+        clampedAlpha: Float
+    ) {
+        val iconAlpha = (224f * clampedAlpha).toInt().coerceIn(0, 255)
+        val textAlpha = (242f * clampedAlpha).toInt().coerceIn(0, 255)
+        iconStrokePaint.alpha = iconAlpha
+
+        // 左侧云朵 + 车外信息
+        canvas.save()
+        canvas.translate(leftX + 1f, baselineY - 1.5f)
+        canvas.scale(1.20f, 1.20f)
+        canvas.drawPath(cloudIconPath, iconStrokePaint)
+        canvas.restore()
+
+        headerPaint.textSize = cachedOutsideHeaderSize
+        CanvasRenderUtils.drawTextWithSoftShadow(
+            canvas, cachedOutsideHeaderText, leftX + 25f, baselineY,
+            headerPaint, textAlpha, 0f, 1.5f, 170
+        )
+        headerPaint.textSize = HEADER_BASE_SIZE
+
+        // 右侧轿车 + 座舱（紧贴右侧安全边界对齐）
+        val cabinTextStartX = rightX - cachedCabinHeaderWidth
+        val carIconLeftX = cabinTextStartX - 26f
+
+        canvas.save()
+        canvas.translate(carIconLeftX, baselineY - 1f)
+        canvas.scale(1.20f, 1.20f)
+        canvas.drawPath(carIconPath, iconStrokePaint)
+        canvas.drawCircle(5.0f, -1.6f, 1.4f, iconStrokePaint)
+        canvas.drawCircle(13.6f, -1.6f, 1.4f, iconStrokePaint)
+        canvas.restore()
+
+        CanvasRenderUtils.drawTextWithSoftShadow(
+            canvas, cachedCabinHeaderText, cabinTextStartX, baselineY,
+            headerRightPaint, textAlpha, 0f, 1.5f, 170
+        )
+    }
+
+    private fun drawTemperaturesAndDelta(
+        canvas: Canvas,
+        leftX: Float,
+        rightX: Float,
+        centerX: Float,
+        baselineY: Float,
+        tempSize: Float,
+        lyricsP: Float,
+        clampedAlpha: Float
+    ) {
+        val mainAlpha = (255f * clampedAlpha).toInt().coerceIn(0, 255)
+
+        val pillSize = lerp(19f, 17.5f, lyricsP)
+        pillTextPaint.textSize = pillSize
+        val pillTextW = pillTextPaint.measureText(cachedDeltaText)
+        val pillWidth = (pillTextW + 26f).coerceAtLeast(70f)
+        val pillHeight = lerp(38f, 35f, lyricsP)
+        val halfPillW = pillWidth * 0.5f
+
+        // 测量大数字并与外侧边界、中央胶囊保持清晰对称防碰
+        tempBigPaint.textSize = tempSize
+        val sideMaxW = (centerX - halfPillW - 10f - leftX).coerceAtLeast(90f)
+        val leftW = tempBigPaint.measureText(cachedOutsideTempText)
+        val rightW = tempBigPaint.measureText(cachedCabinTempText)
+        val maxSideW = if (leftW > rightW) leftW else rightW
+        val fittedTempSize = if (maxSideW > sideMaxW && maxSideW > 1f) {
+            tempSize * (sideMaxW / maxSideW)
+        } else {
+            tempSize
+        }
+        tempBigPaint.textSize = fittedTempSize
+
+        // 左侧车外温度大字（按可见字符左缘紧贴 leftX）
+        tempBigPaint.textAlign = Paint.Align.LEFT
+        tempBigPaint.color = Color.WHITE
+        tempBigPaint.getTextBounds(cachedOutsideTempText, 0, cachedOutsideTempText.length, tempBounds)
+        val leftVisualDrawX = leftX - tempBounds.left.toFloat()
+        CanvasRenderUtils.drawTextWithSoftShadow(
+            canvas, cachedOutsideTempText, leftVisualDrawX, baselineY,
+            tempBigPaint, mainAlpha, 0f, 2f, 175
         )
 
-        // 3. 风速与体感温副标
-        val wsAlpha = (240 * clampedAlpha).toInt()
-        com.car.xiaoouscreen.ui.CanvasRenderUtils.drawTextWithSoftShadow(
-            canvas, cachedHudSubInfoText, weatherX, tempBaselineY + 2f,
-            weatherSubPaint, wsAlpha, 0f, 2f, 200
+        // 右侧座舱温度大字（按可见符号右缘紧贴 rightX，保证与左侧严格以 centerX 为中轴对称）
+        tempBigPaint.textAlign = Paint.Align.RIGHT
+        tempBigPaint.color = cachedCabinValueColor
+        val rightAdvance = tempBigPaint.measureText(cachedCabinTempText)
+        tempBigPaint.getTextBounds(cachedCabinTempText, 0, cachedCabinTempText.length, tempBounds)
+        val rightSideBearing = (rightAdvance - tempBounds.right.toFloat()).coerceAtLeast(0f)
+        val rightVisualDrawX = rightX + rightSideBearing
+        CanvasRenderUtils.drawTextWithSoftShadow(
+            canvas, cachedCabinTempText, rightVisualDrawX, baselineY,
+            tempBigPaint, mainAlpha, 0f, 2f, 175
         )
 
-        // 4. 日期与星期
-        val dlAlpha = (255 * clampedAlpha).toInt()
-        com.car.xiaoouscreen.ui.CanvasRenderUtils.drawTextWithSoftShadow(
-            canvas, ctx.dateStr, hudStartX, dateBaselineY,
-            dateLabelPaint, dlAlpha, 0f, 2f, 180
+        // 中央纯温差胶囊与上下微弱中轴分隔短线
+        val pillCenterY = baselineY - fittedTempSize * 0.36f
+        val halfH = pillHeight * 0.5f
+        pillRect.set(centerX - halfPillW, pillCenterY - halfH, centerX + halfPillW, pillCenterY + halfH)
+
+        dividerPaint.alpha = (62f * clampedAlpha).toInt().coerceIn(0, 255)
+        canvas.drawLine(centerX, pillRect.top - 18f, centerX, pillRect.top - 7f, dividerPaint)
+        canvas.drawLine(centerX, pillRect.bottom + 7f, centerX, pillRect.bottom + 18f, dividerPaint)
+
+        pillBgPaint.color = ColorUtils.blendARGB(Color.parseColor("#0F172A"), cachedDeltaColor, 0.16f)
+        pillBgPaint.alpha = (192f * clampedAlpha).toInt().coerceIn(0, 255)
+        canvas.drawRoundRect(pillRect, halfH, halfH, pillBgPaint)
+
+        pillBorderPaint.color = cachedDeltaColor
+        pillBorderPaint.alpha = (140f * clampedAlpha).toInt().coerceIn(0, 255)
+        canvas.drawRoundRect(pillRect, halfH, halfH, pillBorderPaint)
+
+        val fm = pillTextPaint.fontMetrics
+        val pillTextBaseline = pillCenterY - (fm.ascent + fm.descent) * 0.5f
+        pillTextPaint.color = cachedDeltaColor
+        CanvasRenderUtils.drawTextWithSoftShadow(
+            canvas, cachedDeltaText, centerX, pillTextBaseline,
+            pillTextPaint, mainAlpha, 0f, 1.5f, 150
+        )
+    }
+
+    private fun drawBottomRow(
+        canvas: Canvas,
+        leftX: Float,
+        rightX: Float,
+        baselineY: Float,
+        clampedAlpha: Float
+    ) {
+        val dateAlpha = (252f * clampedAlpha).toInt().coerceIn(0, 255)
+        CanvasRenderUtils.drawTextWithSoftShadow(
+            canvas, cachedDisplayDateStr, leftX, baselineY,
+            datePaint, dateAlpha, 0f, 1.5f, 175
         )
 
-        // 5. 实时环境感知舒适度 或 动态降水预警文字
-        if (cachedHudHasValidRainAlert) {
-            val rpAlpha = (245 * clampedAlpha).toInt()
-            val maxRainWidth = (region.rightX - 12f - hudStartX).coerceAtLeast(100f)
-            if (cachedRainEllipsizeSource != cachedHudRainText || kotlin.math.abs(cachedRainMaxWidth - maxRainWidth) > 1f) {
-                cachedRainEllipsizeSource = cachedHudRainText
+        val sepX = leftX + cachedDateWidth + 4f
+        bottomSubPaint.textSize = BOTTOM_STATUS_SIZE
+        bottomSubPaint.color = colorDateSep
+        CanvasRenderUtils.drawTextWithSoftShadow(
+            canvas, cachedDateSepText, sepX, baselineY,
+            bottomSubPaint, (212f * clampedAlpha).toInt().coerceIn(0, 255), 0f, 1.5f, 160
+        )
+
+        val statusStartX = sepX + cachedDateSepWidth + 4f
+        if (cachedHasValidRainAlert) {
+            val maxRainWidth = (rightX - statusStartX).coerceAtLeast(80f)
+            if (abs(cachedRainMaxWidth - maxRainWidth) > 1f) {
                 cachedRainMaxWidth = maxRainWidth
-                val originalSize = 21f
-                dateSubPaint.textSize = originalSize
-                if (dateSubPaint.measureText(cachedHudRainText) <= maxRainWidth) {
-                    cachedRainTextToDraw = cachedHudRainText
-                    cachedRainTextSize = originalSize
+                bottomSubPaint.textSize = BOTTOM_STATUS_SIZE
+                if (bottomSubPaint.measureText(cachedRainSourceText) <= maxRainWidth) {
+                    cachedRainDrawText = cachedRainSourceText
+                    cachedRainTextSize = BOTTOM_STATUS_SIZE
                 } else {
-                    dateSubPaint.textSize = 18f
-                    if (dateSubPaint.measureText(cachedHudRainText) <= maxRainWidth) {
-                        cachedRainTextToDraw = cachedHudRainText
-                        cachedRainTextSize = 18f
+                    bottomSubPaint.textSize = BOTTOM_COMPACT_SIZE
+                    cachedRainTextSize = BOTTOM_COMPACT_SIZE
+                    cachedRainDrawText = if (bottomSubPaint.measureText(cachedRainSourceText) <= maxRainWidth) {
+                        cachedRainSourceText
                     } else {
-                        cachedRainTextToDraw = TextUtils.ellipsize(
-                            cachedHudRainText,
-                            dateSubPaint,
+                        TextUtils.ellipsize(
+                            cachedRainSourceText,
+                            bottomSubPaint,
                             maxRainWidth,
                             TextUtils.TruncateAt.END
                         ).toString()
-                        cachedRainTextSize = 18f
                     }
                 }
             }
 
-            dateSubPaint.textSize = cachedRainTextSize
-            com.car.xiaoouscreen.ui.CanvasRenderUtils.drawTextWithSoftShadow(
-                canvas, cachedRainTextToDraw, hudStartX, noteBaselineY,
-                dateSubPaint, rpAlpha, 0f, 2f, 180
+            bottomSubPaint.textSize = cachedRainTextSize
+            bottomSubPaint.color = Color.parseColor("#E0F2FE")
+            CanvasRenderUtils.drawTextWithSoftShadow(
+                canvas, cachedRainDrawText, statusStartX, baselineY,
+                bottomSubPaint, (248f * clampedAlpha).toInt().coerceIn(0, 255), 0f, 1.5f, 175
             )
-            dateSubPaint.textSize = 21f
+            bottomSubPaint.textSize = BOTTOM_STATUS_SIZE
         } else {
-            val dsAlpha = (248 * clampedAlpha).toInt()
-            com.car.xiaoouscreen.ui.CanvasRenderUtils.drawTextWithSoftShadow(
-                canvas, cachedHudPrefixText, hudStartX, noteBaselineY,
-                dateSubPaint, dsAlpha, 0f, 2f, 180
+            bottomSubPaint.textSize = BOTTOM_STATUS_SIZE
+            bottomSubPaint.color = Color.parseColor("#E2E8F0")
+            CanvasRenderUtils.drawTextWithSoftShadow(
+                canvas, cachedBottomPrefixText, statusStartX, baselineY,
+                bottomSubPaint, (244f * clampedAlpha).toInt().coerceIn(0, 255), 0f, 1.5f, 175
             )
-
-            val comfortX = hudStartX + cachedHudPrefixWidth
-            val noteAlpha = (255 * clampedAlpha).toInt()
-            comfortLabelPaint.color = cachedHudComfort.color
-            com.car.xiaoouscreen.ui.CanvasRenderUtils.drawTextWithSoftShadow(
-                canvas, cachedHudComfort.statusText, comfortX, noteBaselineY,
-                comfortLabelPaint, noteAlpha, 0f, 2f, 180
+            bottomComfortPaint.color = cachedCabinComfort.color
+            CanvasRenderUtils.drawTextWithSoftShadow(
+                canvas, cachedCabinComfort.label, statusStartX + cachedBottomPrefixWidth, baselineY,
+                bottomComfortPaint, (255f * clampedAlpha).toInt().coerceIn(0, 255), 0f, 1.5f, 175
             )
         }
     }

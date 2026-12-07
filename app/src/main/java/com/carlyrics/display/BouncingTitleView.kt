@@ -147,6 +147,16 @@ class BouncingTitleView @JvmOverloads constructor(
         alpha = 1f
     }
 
+    override fun onVisibilityChanged(changedView: android.view.View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        if (visibility != VISIBLE) {
+            removeCallbacks(resumeRunnable)
+            bounceAnimator?.pause()
+        } else if (isBouncing && isAttachedToWindow && bounceAnimator?.isPaused == true) {
+            postDelayed(resumeRunnable, 1500L)
+        }
+    }
+
     override fun onDetachedFromWindow() {
         stopBounce()
         super.onDetachedFromWindow()

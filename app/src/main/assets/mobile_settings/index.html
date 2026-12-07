@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#DCE4EC" />
+  <title>小欧屏 · 手机端设置中心</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- 顶部车机联动状态栏 -->
+    <header class="neu-shell top-bar">
+      <div class="top-bar-row">
+        <div class="brand-group">
+          <div class="brand-logo" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="2" y="4" width="20" height="14" rx="3"></rect>
+              <path d="M8 21h8"></path>
+              <path d="M12 18v3"></path>
+            </svg>
+          </div>
+          <div>
+            <div class="brand-title">小欧屏 · 手机端设置</div>
+            <div class="brand-sub" id="connection-status">
+              <span class="dot dot-green" id="sse-dot"></span>
+              <span id="sse-label">正在连接车机...</span>
+            </div>
+          </div>
+        </div>
+        <button class="neu-btn neu-btn-sm" id="btn-refresh-all" type="button" title="同步最新状态">
+          刷新同步
+        </button>
+      </div>
+
+      <div class="status-pills" id="top-status-pills">
+        <span class="pill pill-gray" id="pill-proj">未投屏</span>
+        <span class="pill pill-blue" id="pill-sources">歌词源: --</span>
+        <span class="pill pill-gray" id="pill-weather">天气: --</span>
+        <span class="pill pill-inset" id="pill-music">未播放音乐</span>
+      </div>
+    </header>
+
+    <!-- 二级页面顶部返回与分级导航条 (仅进入子页面时显示) -->
+    <nav class="neu-shell subnav-bar hidden" id="subnav-bar">
+      <div class="subnav-top">
+        <button class="neu-btn neu-btn-sm" id="btn-back-home" type="button">
+          ← 主分级菜单
+        </button>
+        <div class="subnav-title-wrap">
+          <div class="subnav-title" id="subnav-title">--</div>
+          <div class="subnav-subtitle" id="subnav-subtitle">--</div>
+        </div>
+      </div>
+      <div class="subnav-strip" id="subnav-strip"></div>
+    </nav>
+
+    <!-- 主内容区域 -->
+    <main class="main-content">
+      <!-- 视图 A：主菜单分级主页（与车机主设置 1:1 分级一致） -->
+      <section id="view-home" class="view-section">
+        <!-- 大号投屏主开关卡片（对应车机左侧栏顶部投屏卡片） -->
+        <div class="neu-card projection-hero" id="home-proj-card">
+          <div class="card-row">
+            <div class="hero-left">
+              <div class="icon-badge" id="home-proj-icon-wrap">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="2" y="4" width="20" height="14" rx="3"></rect>
+                  <path d="M8 21h8M12 18v3"></path>
+                </svg>
+              </div>
+              <div>
+                <div class="row-title-wrap">
+                  <span class="card-title">小欧屏投屏</span>
+                  <span class="mini-badge" id="home-proj-badge">已暂停</span>
+                </div>
+                <div class="card-desc">副屏无线流转服务 · 实时双向同步</div>
+              </div>
+            </div>
+            <button class="neu-switch" id="switch-home-proj" type="button" role="switch" aria-checked="false">
+              <span class="neu-switch-thumb"><span class="neu-switch-dot"></span></span>
+            </button>
+          </div>
+        </div>
+
+        <div class="section-header">
+          <div class="section-accent"></div>
+          <span class="section-title">车机主设置分级菜单</span>
+          <span class="section-hint">点击进入对应子设置</span>
+        </div>
+
+        <!-- 8 大主分级菜单网格 -->
+        <div class="menu-grid" id="main-menu-grid"></div>
+      </section>
+
+      <!-- 视图 B：二级详细设置页 -->
+      <section id="view-detail" class="view-section hidden">
+        <div id="detail-container"></div>
+      </section>
+    </main>
+  </div>
+
+  <!-- 确认弹窗 -->
+  <div class="modal-backdrop hidden" id="confirm-modal">
+    <div class="neu-shell modal-card">
+      <div class="modal-title" id="confirm-title">确认操作</div>
+      <div class="modal-desc" id="confirm-desc">确定要执行此操作吗？</div>
+      <div class="modal-actions">
+        <button class="neu-btn" id="confirm-cancel" type="button">取消</button>
+        <button class="neu-btn neu-btn-danger" id="confirm-ok" type="button">确认</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 全局轻提示 Toast -->
+  <div class="neu-toast hidden" id="toast">
+    <span class="dot dot-blue"></span>
+    <span id="toast-text">已更新</span>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

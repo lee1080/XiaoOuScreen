@@ -1,5 +1,7 @@
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.Properties
 
 plugins {
@@ -45,9 +47,125 @@ if (isBuilding) {
 val currentVersionCode = buildNum.coerceAtLeast(1)
 val currentVersionName = "$major.$minor.$patch"
 
+// 读取本地安全密钥配置（不进公开 GitHub 仓库）并生成混淆后的 Native C++ 头文件
+val localProps = Properties()
+listOf(
+    rootProject.file("../xiaoou_secrets.properties"),
+    rootProject.file("../local.properties"),
+    rootProject.file("local.properties")
+).forEach { f ->
+    if (f.exists()) {
+        FileInputStream(f).use { localProps.load(it) }
+    }
+}
+val appHmacSecret = (localProps.getProperty("xiaoou.appHmacSecret")
+    ?: System.getenv("XIAOOU_APP_HMAC_SECRET")
+    ?: "").trim()
+val appCertSha256Hex = (localProps.getProperty("xiaoou.appCertSha256")
+    ?: System.getenv("XIAOOU_APP_CERT_SHA256")
+    ?: "").replace(":", "").trim().uppercase()
+
+val nativeGenIncludeDir = layout.buildDirectory.dir("generated/xiaoou_native/include").get().asFile
+val nativeSecretHeaderFile = File(nativeGenIncludeDir, "secret_obf.h")
+val nativeSecretStampFile = File(nativeGenIncludeDir, ".secret_stamp")
+
+fun generateObfuscatedSecretHeader() {
+    nativeGenIncludeDir.mkdirs()
+    val pkgName = "com.car.xiaoouscreen"
+    val stampInput = "v2|$appHmacSecret|$appCertSha256Hex|$pkgName"
+    val stampDigest = MessageDigest.getInstance("SHA-256")
+        .digest(stampInput.toByteArray(Charsets.UTF_8))
+        .joinToString("") { "%02x".format(it) }
+
+    if (nativeSecretHeaderFile.exists() &&
+        nativeSecretStampFile.exists() &&
+        nativeSecretStampFile.readText(Charsets.UTF_8).trim() == stampDigest
+    ) {
+        return
+    }
+
+    val rng = SecureRandom()
+    val secretBytes = appHmacSecret.toByteArray(Charsets.UTF_8)
+    val secretMask = ByteArray(secretBytes.size.coerceAtLeast(1))
+    rng.nextBytes(secretMask)
+    val secretEnc = if (secretBytes.isNotEmpty()) {
+        ByteArray(secretBytes.size) { i ->
+            val salt = ((i * 0x5A + 0xA5) and 0xFF)
+            ((secretBytes[i].toInt() and 0xFF) xor (secretMask[i].toInt() and 0xFF) xor salt).toByte()
+        }
+    } else {
+        byteArrayOf(0)
+    }
+
+    val certValid = appCertSha256Hex.length == 64 && appCertSha256Hex.all { it in '0'..'9' || it in 'A'..'F' }
+    val certBytes = if (certValid) {
+        ByteArray(32) { i -> appCertSha256Hex.substring(i * 2, i * 2 + 2).toInt(16).toByte() }
+    } else {
+        ByteArray(32)
+    }
+    val certMask = ByteArray(32)
+    rng.nextBytes(certMask)
+    val certEnc = ByteArray(32) { i ->
+        val salt = ((i * 0x1F + 0x73) and 0xFF)
+        ((certBytes[i].toInt() and 0xFF) xor (certMask[i].toInt() and 0xFF) xor salt).toByte()
+    }
+
+    val pkgBytes = pkgName.toByteArray(Charsets.UTF_8)
+    val pkgMask = ByteArray(pkgBytes.size)
+    rng.nextBytes(pkgMask)
+    val pkgEnc = ByteArray(pkgBytes.size) { i ->
+        val salt = ((i * 0x3D + 0x5A) and 0xFF)
+        ((pkgBytes[i].toInt() and 0xFF) xor (pkgMask[i].toInt() and 0xFF) xor salt).toByte()
+    }
+
+    fun ByteArray.toCppHexArray(): String =
+        joinToString(", ") { "0x%02Xu".format(it.toInt() and 0xFF) }
+
+    val headerText = buildString {
+        appendLine("#pragma once")
+        appendLine("#include <cstddef>")
+        appendLine("#include <cstdint>")
+        appendLine()
+        appendLine("namespace xiaoou_sec {")
+        appendLine("static constexpr size_t kSecretLen = ${secretBytes.size};")
+        appendLine("static const volatile uint8_t kSecretEnc[${secretEnc.size}] = { ${secretEnc.toCppHexArray()} };")
+        appendLine("static const volatile uint8_t kSecretMask[${secretMask.size}] = { ${secretMask.toCppHexArray()} };")
+        appendLine()
+        appendLine("static constexpr bool kCertCheckEnabled = ${if (certValid) "true" else "false"};")
+        appendLine("static const volatile uint8_t kCertSha256Enc[32] = { ${certEnc.toCppHexArray()} };")
+        appendLine("static const volatile uint8_t kCertSha256Mask[32] = { ${certMask.toCppHexArray()} };")
+        appendLine()
+        appendLine("static constexpr size_t kPkgLen = ${pkgBytes.size};")
+        appendLine("static const volatile uint8_t kPkgEnc[${pkgBytes.size}] = { ${pkgEnc.toCppHexArray()} };")
+        appendLine("static const volatile uint8_t kPkgMask[${pkgMask.size}] = { ${pkgMask.toCppHexArray()} };")
+        appendLine("} // namespace xiaoou_sec")
+    }
+
+    nativeSecretHeaderFile.writeText(headerText, Charsets.UTF_8)
+    nativeSecretStampFile.writeText(stampDigest, Charsets.UTF_8)
+    if (appHmacSecret.isEmpty()) {
+        logger.warn("[XiaoOuScreen] xiaoou.appHmacSecret is empty in local.properties; store downloads requiring HMAC will be disabled.")
+    }
+}
+
+generateObfuscatedSecretHeader()
+
+val generateNativeSecretHeaderTask = tasks.register("generateNativeSecretHeader") {
+    doLast {
+        generateObfuscatedSecretHeader()
+    }
+}
+
+tasks.configureEach {
+    if (name == "preBuild" || name.startsWith("configureCMake") || name.startsWith("buildCMake")) {
+        dependsOn(generateNativeSecretHeaderTask)
+    }
+}
+
 android {
     namespace = "com.car.xiaoouscreen"
     compileSdk = 34
+    ndkVersion = "25.2.9519653"
 
     defaultConfig {
         applicationId = "com.car.xiaoouscreen"
@@ -55,6 +173,23 @@ android {
         targetSdk = 28
         versionCode = currentVersionCode
         versionName = currentVersionName
+
+        ndk {
+            abiFilters += listOf("armeabi-v7a", "arm64-v8a", "x86_64")
+        }
+
+        externalNativeBuild {
+            cmake {
+                arguments += "-DXIAOOU_GEN_INCLUDE_DIR=${nativeGenIncludeDir.absolutePath.replace("\\", "/")}"
+            }
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
     }
 
     signingConfigs {
@@ -173,4 +308,7 @@ dependencies {
     // UI layouts
     implementation("androidx.constraintlayout:constraintlayout:2.1.4")
     implementation("androidx.recyclerview:recyclerview:1.3.2")
+
+    // Tencent libpag for A/C slot cute pet PAG animation
+    implementation("com.tencent.tav:libpag:4.5.102")
 }

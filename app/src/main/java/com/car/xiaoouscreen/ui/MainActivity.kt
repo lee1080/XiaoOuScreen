@@ -72,6 +72,7 @@ class MainActivity : ComponentActivity(), WeatherOverlayService.ServiceCallback 
 
         // 2. 初始化 ViewModel
         viewModel = ViewModelProvider(this)[SettingsViewModel::class.java]
+        applyNavigationIntent(intent)
 
         // 3. 渲染车规级 1:1 浅色拟物原生界面 (全屏元素统一按 110% 车规比例适度放大，兼顾座舱可读性与精细度)
         setContent {
@@ -96,6 +97,20 @@ class MainActivity : ComponentActivity(), WeatherOverlayService.ServiceCallback 
         WeatherOverlayService.serviceCallback = this
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        applyNavigationIntent(intent)
+    }
+
+    private fun applyNavigationIntent(intent: Intent?) {
+        val rawMenu = intent?.getStringExtra("extra_menu")?.trim()?.uppercase() ?: return
+        val targetMenu = runCatching {
+            com.car.xiaoouscreen.ui.settings.model.MenuItemId.valueOf(rawMenu)
+        }.getOrNull() ?: return
+        viewModel.selectCategory(targetMenu)
+    }
+
     override fun onResume() {
         super.onResume()
         applyCarFullscreenImmersive()
@@ -113,6 +128,13 @@ class MainActivity : ComponentActivity(), WeatherOverlayService.ServiceCallback 
             }
             viewModel.setMusicTitle(title)
         } catch (_: Exception) {}
+    }
+
+    override fun onStop() {
+        super.onStop()
+        try {
+            com.car.xiaoouscreen.ui.settings.pages.clearCutePetPreviewCache()
+        } catch (_: Throwable) {}
     }
 
     override fun onDestroy() {

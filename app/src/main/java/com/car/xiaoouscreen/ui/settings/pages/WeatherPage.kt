@@ -25,6 +25,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -65,6 +66,7 @@ fun WeatherPage(
     onClearCredentials: () -> Unit,
     onRefreshWeather: () -> Unit = {},
     onShowInfo: (AnnotationInfo) -> Unit,
+    isActive: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     var hostInput by remember(state.apiHost) { mutableStateOf(state.apiHost) }
@@ -75,6 +77,11 @@ fun WeatherPage(
     val canUseQWeather = state.enableQWeather && state.apiKey.isNotBlank()
 
     // 切页或退出设置时，自动将输入框里未点「应用」的非空改动同步落盘到本地，防止丢失
+    LaunchedEffect(isActive) {
+        if (!isActive) {
+            latestSilentPersist(latestHostInput, latestKeyInput)
+        }
+    }
     DisposableEffect(Unit) {
         onDispose {
             latestSilentPersist(latestHostInput, latestKeyInput)

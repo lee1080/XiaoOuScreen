@@ -21,29 +21,39 @@ enum class MenuItemId(
         title = "小欧屏设置",
         subtitle = "投屏服务、小欧形象与档位悬浮"
     ),
-    WEATHER_SERVICE(
-        indexStr = "3",
-        title = "天气服务设置",
-        subtitle = "和风高精度天气开关与专属API凭据"
-    ),
     LYRICS_SETTINGS(
-        indexStr = "4",
+        indexStr = "3",
         title = "歌词设置",
         subtitle = "多平台歌词源插件与高级接口"
     ),
     FULLSCREEN_LYRICS(
-        indexStr = "5",
+        indexStr = "4",
         title = "全屏歌词设置",
         subtitle = "外观皮肤、排版布局与字体调节",
         hasQuickSwitch = true
     ),
-    SMART_SCENE(
+    CUTE_PET(
+        indexStr = "5",
+        title = "萌宠设置",
+        subtitle = "萌宠商店下载、本地导入与动作预设"
+    ),
+    QUICK_CONTROL(
         indexStr = "6",
+        title = "快捷控制",
+        subtitle = "原车快捷键与第三方应用联动"
+    ),
+    SMART_SCENE(
+        indexStr = "7",
         title = "智能场景联动",
         subtitle = "整车信号与座舱多场景联动"
     ),
+    WEATHER_SERVICE(
+        indexStr = "8",
+        title = "天气设置",
+        subtitle = "和风高精度天气开关与专属API凭据"
+    ),
     SERVICE_SETTINGS(
-        indexStr = "7",
+        indexStr = "9",
         title = "服务设置",
         subtitle = "开机启动、分项缓存清理与系统维护"
     )
@@ -69,6 +79,7 @@ data class PermissionItem(
 data class LyricSourceItemState(
     val id: String,
     val name: String,
+    val version: String = "",
     val category: String,
     val url: String,
     val enabled: Boolean,
@@ -138,7 +149,20 @@ data class XiaoOuState(
     val miniGearPosition: Int = 0,
     val miniGearRealtimeColorCalc: Boolean = false,
     val slotA: XiaoOuSlotType = XiaoOuSlotType.WEATHER,
-    val slotC: XiaoOuSlotType = XiaoOuSlotType.ALBUM_COVER
+    val slotC: XiaoOuSlotType = XiaoOuSlotType.ALBUM_COVER,
+    val vehicleModelType: com.car.xiaoouscreen.car.VehicleModelType = com.car.xiaoouscreen.car.VehicleModelType.UNKNOWN
+)
+
+/**
+ * 萌宠设置状态
+ */
+data class CutePetState(
+    val presets: List<com.car.xiaoouscreen.pet.CutePetPreset> = emptyList(),
+    val selectedPetId: String = "",
+    val currentTargetState: com.car.xiaoouscreen.pet.CutePetTargetState = com.car.xiaoouscreen.pet.CutePetTargetState.IDLE,
+    val isImporting: Boolean = false,
+    val store: com.car.xiaoouscreen.pet.CutePetStoreManager.StoreState =
+        com.car.xiaoouscreen.pet.CutePetStoreManager.StoreState()
 )
 
 /**
@@ -168,11 +192,14 @@ data class LyricsState(
     val titleFontSize: Int = 27,      // 14..36, 默认 27 (px)
     val lyricFontSize: Int = 88,      // 50..130, 默认 88 (px)
     val preferredSourceId: String = "",
+    val preferTranslationLyrics: Boolean = false,
     val showDefaultClockWhenNoLyrics: Boolean = true,
     val timeOffset: Int = 0,          // -2000..2000, 默认 0 (ms)
     val customLyricUrl: String = "",
     val customCoverUrl: String = "",
-    val customApiKey: String = ""
+    val customApiKey: String = "",
+    val savedSourceUrl: String = "",
+    val isUpdatingSources: Boolean = false
 )
 
 /**
@@ -187,7 +214,14 @@ data class ServiceState(
     val cacheSelectedScope: String = "all",
     val cacheLimitMB: Int = 64, // 8..128, 默认中位 64 (MB)
     val appVersion: String = "v2.6.0-Release",
-    val isCheckingUpdate: Boolean = false
+    val isCheckingUpdate: Boolean = false,
+    val remoteServerRunning: Boolean = false,
+    val remoteServerUrl: String = "",
+    val remoteServerInterfaceLabel: String = "",
+    val remoteServerAlternateUrls: List<String> = emptyList(),
+    val remoteServerPort: Int = 8088,
+    val remoteConnectedClients: Int = 0,
+    val remoteServerError: String? = null
 )
 
 /**
@@ -219,6 +253,15 @@ data class SmartSceneState(
 )
 
 /**
+ * 快捷控制 · 原车快捷键设置状态
+ */
+data class QuickControlState(
+    val steeringWheelMediaControlEnabled: Boolean = false,
+    val oilKeyTrunkEnabled: Boolean = false,
+    val oilKeyTriggerMode: String = "short" // "short" | "long"
+)
+
+/**
  * ? 按钮注释弹窗数据
  */
 data class AnnotationInfo(
@@ -246,9 +289,11 @@ data class SettingsState(
     val activeCategory: MenuItemId = MenuItemId.WELCOME,
     val welcome: WelcomeState = WelcomeState(),
     val xiaoou: XiaoOuState = XiaoOuState(),
+    val cutePet: CutePetState = CutePetState(),
     val weather: WeatherState = WeatherState(),
     val lyrics: LyricsState = LyricsState(),
     val smartScene: SmartSceneState = SmartSceneState(),
+    val quickControl: QuickControlState = QuickControlState(),
     val sources: List<LyricSourceItemState> = listOf(
         LyricSourceItemState(
             id = "gdstudio_proxy",

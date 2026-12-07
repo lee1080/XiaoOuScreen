@@ -44,6 +44,8 @@
 # ==================== 工具类与日志管理器 ====================
 -keep class com.carlyrics.util.** { *; }
 -keepclassmembers class com.carlyrics.util.** { *; }
+-keep class com.car.xiaoouscreen.remote.** { *; }
+-keepclassmembers class com.car.xiaoouscreen.remote.** { *; }
 
 # ==================== Retrofit 2 & OkHttp 3 & Gson 混淆保护 ====================
 -dontwarn retrofit2.**
@@ -98,8 +100,20 @@
 -dontwarn kotlinx.coroutines.**
 -keep class kotlinx.coroutines.** { *; }
 
+# ==================== Tencent libpag (萌宠 PAG 动画解码与渲染) ====================
+-keep class org.libpag.** { *; }
+-keep class org.extra.** { *; }
+-keep class androidx.exifinterface.** { *; }
+-dontwarn org.libpag.**
+-dontwarn org.extra.**
+
 # ==================== 枚举安全保留 ====================
 -keepclassmembers enum * {
     public static **[] values();
     public static ** valueOf(java.lang.String);
+}
+
+# ==================== Native JNI 签名校验类 ====================
+-keep class com.car.xiaoouscreen.security.XiaoOuHmacSigner {
+    *;
 }

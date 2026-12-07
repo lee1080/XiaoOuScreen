@@ -297,7 +297,7 @@ class SkinGlassmorphism(context: Context) : LyricsSkin(context) {
         }
 
         if (currentIndex in lyLineViews.indices) lyLineViews[currentIndex].apply {
-            KaraokeHelper.resetKaraoke(this, lyricLines[currentIndex].text)
+            KaraokeHelper.resetKaraoke(this, lyricLines[currentIndex].text, marqueeEnabled)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, fontSizeSp / CURRENT_SCALE); setTextColor(LYRIC_NORMAL_COLOR)
             gradientStart = null; typeface = Typeface.DEFAULT_BOLD
             letterSpacing = 0.01f

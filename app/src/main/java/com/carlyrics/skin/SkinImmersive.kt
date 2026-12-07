@@ -310,18 +310,46 @@ class SkinImmersive(context: Context) : LyricsSkin(context) {
             return target
         }
 
-        // 还原所有行到各级别
-        for (i in lyLineViews.indices) {
-            val dist = Math.abs(i - target)
-            when {
-                dist == 0 -> {
+        // 差分更新：仅还原旧焦点邻域与刷新新焦点邻域 [index - 2 .. index + 2]，彻底消除每次切行遍历上百行的全树重排与 Skia 震荡
+        val oldIndex = currentIndex
+        val resetStart = if (oldIndex >= 0) (oldIndex - 2).coerceAtLeast(0) else 0
+        val resetEnd = if (oldIndex >= 0) (oldIndex + 2).coerceAtMost(lyLineViews.lastIndex) else -1
+        for (i in resetStart..resetEnd) {
+            if (kotlin.math.abs(i - target) <= 2) continue
+            lyLineViews[i].apply {
+                if (i == oldIndex) {
+                    KaraokeHelper.resetKaraoke(this, lyricLines[i].text, marqueeEnabled)
+                }
+                alpha = 0.20f
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, fontSizeSp * (0.875f / CURRENT_SCALE))
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Color.parseColor("#33FFFFFF"))
+                gradientStart = null
+                clearTextShader()
+                accentLineColor = null
+                letterSpacing = 0.01f
+                setPadding(dp(16), dp(4), dp(16), dp(4))
+                background = null
+            }
+        }
+
+        val newStart = (target - 2).coerceAtLeast(0)
+        val newEnd = (target + 2).coerceAtMost(lyLineViews.lastIndex)
+        for (i in newStart..newEnd) {
+            val dist = kotlin.math.abs(i - target)
+            if (i == oldIndex && dist != 0) {
+                KaraokeHelper.resetKaraoke(lyLineViews[i], lyricLines[i].text, marqueeEnabled)
+            }
+            when (dist) {
+                0 -> {
                     lyLineViews[i].apply {
-                        alpha = 1f; setTextSize(TypedValue.COMPLEX_UNIT_SP, fontSizeSp)
-                        typeface = Typeface.DEFAULT_BOLD; letterSpacing = -0.015f
+                        alpha = 1f
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, fontSizeSp)
+                        typeface = Typeface.DEFAULT_BOLD
+                        letterSpacing = -0.015f
                         clearTextShader()
                         setPadding(dp(24), dp(8), dp(16), dp(8))
                         accentLineColor = Color.parseColor("#FF758C")
-                        setShadowLayer(2f, 0f, 0f, Color.parseColor("#FF799D"))
                         background = null
                         val nextTs = lyricLines.getOrNull(i + 1)?.timestamp
                         KaraokeHelper.applyKaraoke(
@@ -335,34 +363,29 @@ class SkinImmersive(context: Context) : LyricsSkin(context) {
                         invalidate()
                     }
                 }
-                dist == 1 -> lyLineViews[i].apply {
-                    KaraokeHelper.resetKaraoke(this, lyricLines[i].text)
-                    alpha = 0.45f; setTextSize(TypedValue.COMPLEX_UNIT_SP, fontSizeSp * (1.19f / CURRENT_SCALE))
-                    typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.parseColor("#73FFFFFF"))
-                    gradientStart = null; clearTextShader(); accentLineColor = null
+                1 -> lyLineViews[i].apply {
+                    alpha = 0.45f
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, fontSizeSp * (1.19f / CURRENT_SCALE))
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(Color.parseColor("#73FFFFFF"))
+                    gradientStart = null
+                    clearTextShader()
+                    accentLineColor = null
                     letterSpacing = 0.01f
                     setPadding(dp(16), dp(6), dp(16), dp(6))
                     background = null
                 }
-                dist == 2 -> lyLineViews[i].apply {
-                    KaraokeHelper.resetKaraoke(this, lyricLines[i].text)
-                    alpha = 0.20f; setTextSize(TypedValue.COMPLEX_UNIT_SP, fontSizeSp / CURRENT_SCALE)
-                    typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.parseColor("#33FFFFFF"))
-                    gradientStart = null; clearTextShader(); accentLineColor = null
+                else -> lyLineViews[i].apply {
+                    alpha = 0.20f
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, fontSizeSp / CURRENT_SCALE)
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(Color.parseColor("#33FFFFFF"))
+                    gradientStart = null
+                    clearTextShader()
+                    accentLineColor = null
                     letterSpacing = 0.01f
                     setPadding(dp(16), dp(5), dp(16), dp(5))
                     background = null
-                    setShadowLayer(0f, 0f, 0f, 0)
-                }
-                else -> lyLineViews[i].apply {
-                    KaraokeHelper.resetKaraoke(this, lyricLines[i].text)
-                    alpha = 0.20f; setTextSize(TypedValue.COMPLEX_UNIT_SP, fontSizeSp * (0.875f / CURRENT_SCALE))
-                    typeface = Typeface.DEFAULT_BOLD; setTextColor(Color.parseColor("#33FFFFFF"))
-                    gradientStart = null; clearTextShader(); accentLineColor = null
-                    letterSpacing = 0.01f
-                    setPadding(dp(16), dp(4), dp(16), dp(4))
-                    background = null
-                    setShadowLayer(0f, 0f, 0f, 0)
                 }
             }
         }

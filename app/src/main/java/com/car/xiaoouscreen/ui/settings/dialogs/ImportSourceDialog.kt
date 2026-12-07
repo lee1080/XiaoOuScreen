@@ -80,8 +80,9 @@ import java.util.concurrent.TimeUnit
  */
 @Composable
 fun ImportSourceDialog(
+    initialSourceUrl: String = "",
     onDismiss: () -> Unit,
-    onSourcesImported: (List<LyricsSource>) -> Unit,
+    onSourcesImported: (List<LyricsSource>, String?) -> Unit,
     onShowToast: (String) -> Unit
 ) {
     val context = LocalContext.current
@@ -90,9 +91,10 @@ fun ImportSourceDialog(
     // 当前选中的 Tab: "url" 或 "file"
     var currentTab by remember { mutableStateOf("url") }
 
-    // Tab 1: 从 URL 导入状态
-    var urlInput by remember { mutableStateOf("") }
+    // Tab 1: 从 URL 导入状态（自动回填上次记录的订阅链接）
+    var urlInput by remember(initialSourceUrl) { mutableStateOf(initialSourceUrl) }
     var isUrlParsing by remember { mutableStateOf(false) }
+    var isUrlUpdating by remember { mutableStateOf(false) }
     val parsedUrlSources = remember { mutableStateListOf<LyricsSourceItem>() }
     val selectedUrlSourceIds = remember { mutableStateListOf<String>() }
     var isParsedReady by remember { mutableStateOf(false) }
@@ -319,7 +321,7 @@ fun ImportSourceDialog(
                                 ) {
                                     if (urlInput.isEmpty()) {
                                         Text(
-                                            text = "输入插件 URL (支持 .js 单源或 .json 合集链接)",
+                                            text = "输入插件 URL (支持 .zip 压缩包、.json 合集或 .js 单源)",
                                             fontSize = 12.sp,
                                             color = NeuColors.TextMuted
                                         )
@@ -345,6 +347,7 @@ fun ImportSourceDialog(
                                 NeuButton(
                                     text = if (isUrlParsing) "解析中..." else if (isParsedReady) "重新解析" else "解析",
                                     onClick = {
+                                        if (isUrlParsing || isUrlUpdating) return@NeuButton
                                         val trimmedUrl = urlInput.trim()
                                         if (trimmedUrl.isBlank()) {
                                             onShowToast("请先输入有效的歌词源 URL 链接")
@@ -356,63 +359,46 @@ fun ImportSourceDialog(
                                             parsedUrlSources.clear()
                                             selectedUrlSourceIds.clear()
 
-                                            try {
-                                                withContext(Dispatchers.IO) {
-                                                    val req = Request.Builder().url(trimmedUrl).build()
-                                                    val bodyStr = com.carlyrics.lyrics.LyricsSourceRunner.client.newCall(req).execute().use { resp ->
-                                                        if (!resp.isSuccessful) {
-                                                            throw IllegalStateException("HTTP 状态码: ${resp.code}")
-                                                        }
-                                                        resp.body?.string() ?: ""
-                                                    }
-                                                    val trimmedBody = bodyStr.trim()
-
-                                                    if (trimmedBody.startsWith("{") || trimmedBody.startsWith("[")) {
-                                                        // JSON 合集
-                                                        val colResult = LyricsSourceManager.parseCollectionJson(trimmedBody)
-                                                        colResult.onSuccess { col ->
-                                                            val items = col.sources ?: emptyList()
-                                                            withContext(Dispatchers.Main) {
-                                                                parsedUrlSources.addAll(items)
-                                                                selectedUrlSourceIds.addAll(items.mapNotNull { it.id })
-                                                                isParsedReady = true
-                                                                onShowToast("已解析出合集中的 ${items.size} 个歌词源")
-                                                            }
-                                                        }.onFailure { e ->
-                                                            withContext(Dispatchers.Main) {
-                                                                onShowToast("解析合集失败: ${e.message}")
-                                                            }
-                                                        }
-                                                    } else {
-                                                        // 单个 JS 源
-                                                        val defaultId = trimmedUrl.substringAfterLast("/").substringBefore("?")
-                                                        val meta = LyricsSourceRunner.parseMetadata(trimmedBody, defaultId)
-                                                        val item = LyricsSourceItem(
-                                                            id = meta.id,
-                                                            name = meta.name,
-                                                            version = meta.version,
-                                                            author = meta.author,
-                                                            description = meta.description,
-                                                            url = trimmedUrl,
-                                                            script = trimmedBody
-                                                        )
-                                                        withContext(Dispatchers.Main) {
-                                                            parsedUrlSources.add(item)
-                                                            selectedUrlSourceIds.add(meta.id)
-                                                            isParsedReady = true
-                                                            onShowToast("已解析出单源：「${meta.name}」")
-                                                        }
-                                                    }
-                                                }
-                                            } catch (e: Exception) {
+                                            val parseResult = LyricsSourceManager.parseSourcesFromUrl(trimmedUrl)
+                                            parseResult.onSuccess { items ->
+                                                parsedUrlSources.addAll(items)
+                                                selectedUrlSourceIds.addAll(items.mapNotNull { it.id })
+                                                isParsedReady = items.isNotEmpty()
+                                                onShowToast(
+                                                    if (items.size > 1) "已解析出 ${items.size} 个独立歌词源"
+                                                    else "已解析出歌词源：「${items.firstOrNull()?.name ?: "未知"}」"
+                                                )
+                                            }.onFailure { e ->
                                                 onShowToast("网络请求或解析失败: ${e.message}")
-                                            } finally {
-                                                isUrlParsing = false
                                             }
+                                            isUrlParsing = false
                                         }
                                     },
                                     textColor = NeuColors.AccentBlue
                                 )
+
+                                if (urlInput.isNotBlank()) {
+                                    NeuButton(
+                                        text = if (isUrlUpdating) "更新中..." else "更新",
+                                        onClick = {
+                                            if (isUrlParsing || isUrlUpdating) return@NeuButton
+                                            val trimmedUrl = urlInput.trim()
+                                            coroutineScope.launch {
+                                                isUrlUpdating = true
+                                                val updateRes = LyricsSourceManager.updateFromSubscriptionUrl(trimmedUrl)
+                                                updateRes.onSuccess { updatedList ->
+                                                    onSourcesImported(updatedList, trimmedUrl)
+                                                    onShowToast("已从链接更新 ${updatedList.size} 个歌词源")
+                                                    onDismiss()
+                                                }.onFailure { err ->
+                                                    onShowToast("更新失败: ${err.message}")
+                                                }
+                                                isUrlUpdating = false
+                                            }
+                                        },
+                                        isPrimary = true
+                                    )
+                                }
                             }
 
                             // 展开解析出的源列表
@@ -491,30 +477,12 @@ fun ImportSourceDialog(
                                     }
 
                                     coroutineScope.launch {
-                                        val importedList = mutableListOf<LyricsSource>()
-                                        withContext(Dispatchers.IO) {
-                                            for (item in toImport) {
-                                                val id = item.id ?: "src_${System.currentTimeMillis()}"
-                                                val script = item.script ?: ""
-                                                val meta = if (script.isNotBlank()) {
-                                                    LyricsSourceRunner.parseMetadata(script, id)
-                                                } else {
-                                                    LyricsSource(
-                                                        id = id,
-                                                        name = item.name ?: id,
-                                                        version = item.version ?: "1.0.0",
-                                                        author = item.author ?: "",
-                                                        description = item.description ?: "",
-                                                        script = script,
-                                                        url = item.url ?: "",
-                                                        isEnabled = true
-                                                    )
-                                                }
-                                                LyricsSourceManager.saveSource(meta.copy(isEnabled = true))
-                                                importedList.add(meta)
-                                            }
-                                        }
-                                        onSourcesImported(importedList)
+                                        val trimmedUrl = urlInput.trim()
+                                        val importedList = LyricsSourceManager.importItems(
+                                            items = toImport,
+                                            collectionUrl = trimmedUrl
+                                        )
+                                        onSourcesImported(importedList, trimmedUrl.ifBlank { null })
                                         onShowToast("已成功导入并更新 ${importedList.size} 个歌词源")
                                         onDismiss()
                                     }
@@ -667,7 +635,7 @@ fun ImportSourceDialog(
                                                 importedList.add(meta)
                                             }
                                         }
-                                        onSourcesImported(importedList)
+                                        onSourcesImported(importedList, null)
                                         onShowToast("已成功导入并更新 ${importedList.size} 个歌词源")
                                         onDismiss()
                                     }
